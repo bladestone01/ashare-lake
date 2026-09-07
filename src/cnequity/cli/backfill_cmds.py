@@ -7,6 +7,7 @@ recovering staging an interrupted terminal run left behind).
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 from datetime import date, timedelta
@@ -18,6 +19,7 @@ from cnequity.cli._shared import (
     _cfg,
     _progress_logging,
     config_option,
+    parse_date_option,
 )
 from cnequity.domain.datasets import fetch_semantics, get_dataset
 from cnequity.domain.market_time import shanghai_today
@@ -105,6 +107,7 @@ def backfill(
 ):
     """Backfill a dataset."""
     _progress_logging()
+    _require_known_dataset(dataset)
     if fetch_semantics(dataset) == "snapshot" and not get_dataset(dataset).backfill_source:
         raise click.ClickException(
             f"{dataset}: backfill not supported — fetch semantics are snapshot "
@@ -137,8 +140,8 @@ def backfill(
         if retry_failed and force:
             raise click.ClickException("Use either --retry-failed or --force, not both.")
         cfg._sector_bars_force = force
-    start_d = date.fromisoformat(start_str) if start_str else None
-    end_d = date.fromisoformat(end_str) if end_str else None
+    start_d = parse_date_option(start_str, "--start")
+    end_d = parse_date_option(end_str, "--end")
     if bse_tip_repair:
         if not symbols_str:
             raise click.ClickException("--bse-tip-repair requires --symbols")
@@ -276,6 +279,23 @@ def _finish_backfill_run(engine, result: dict) -> dict:
     return result
 
 
+def _run_had_step_failure(engine: JobEngine, run_id: str) -> bool:
+    """Whether a step in *run_id* actually failed, whatever tier softened it.
+
+    ``aggregate_run_status`` deliberately reports a *run* as degraded rather
+    than failed when the step that raised was not core: in the daily job the
+    other datasets still landed and the lake stays usable. A single-dataset
+    sweep has no such consolation — that one dataset is the entire job — and
+    35 of the registered steps are non-core, so reading the run tier here let
+    `cne backfill` print ``"status": "success"`` and exit 0 for a sweep whose
+    every slice had raised.
+    """
+    aggregate = engine.manifest.aggregate_run_status(run_id)
+    return bool(aggregate["core_failures"]) or any(
+        str(item["status"]) in {"failed", "blocked"} for item in aggregate["degraded_results"]
+    )
+
+
 def _recover_compactable_backfill_staging(engine: JobEngine, dataset: str) -> list[str]:
     """Compact staged rows left by an interrupted terminal backfill run.
 
@@ -309,7 +329,11 @@ def _recover_compactable_backfill_staging(engine: JobEngine, dataset: str) -> li
     recovered: list[str] = []
     for run in engine.manifest.list_runs("backfill"):
         run_id = str(run["run_id"])
-        if run["status"] not in ("success", "warning", "failed"):
+        # Name the in-flight states, not the terminal ones. Listing the
+        # terminal spellings is how `degraded` — a status this same release
+        # taught the engine to return — came to be skipped here, leaving the
+        # staged rows of exactly the runs most likely to have some.
+        if run["status"] in ("running", "stale"):
             continue
         batches = engine.manifest.get_batches_for_run(run_id)
         if any(batch["dataset"] == "compact" and batch["status"] == "success" for batch in batches):
@@ -325,6 +349,24 @@ def _recover_compactable_backfill_staging(engine: JobEngine, dataset: str) -> li
                 run_id,
             )
     return recovered
+
+
+def _require_known_dataset(dataset: str) -> None:
+    """Reject a mistyped name with the near misses, not a ``KeyError`` dump.
+
+    `cne backfill` takes a dataset, and the registry lookup that rejects an
+    unknown one raised straight through the CLI — so a typo printed a Python
+    traceback instead of telling the operator what to type.
+    """
+    from cnequity.domain.datasets import DATASETS
+
+    if dataset in DATASETS:
+        return
+    close = difflib.get_close_matches(dataset, sorted(DATASETS), n=3)
+    hint = f" Did you mean: {', '.join(close)}?" if close else ""
+    raise click.ClickException(
+        f"unknown dataset {dataset!r}.{hint} `cne status --datasets` lists every dataset."
+    )
 
 
 def _run_backfill(cfg, dataset: str, start: date | None, end: date | None) -> dict:
@@ -347,6 +389,18 @@ def _run_backfill(cfg, dataset: str, start: date | None, end: date | None) -> di
 
 
 def _backfill_once(cfg, dataset: str) -> dict:
+    # CNINFO range steps also protect direct step invocations with an internal
+    # 31-day window, but the CLI must make each window a separate run so the
+    # compact boundary drains staging before the next window is fetched.  If
+    # no explicit range was supplied, an omitted --end means today.
+    # `regulatory_events` is chunked alongside it for the same compact bound,
+    # though it no longer fetches: it derives from the announcements already
+    # indexed and clamps each slice to their range, so a floor that predates
+    # the lake's own history costs a skipped slice, not a failed sweep.
+    if dataset in {"announcement_index", "regulatory_events"}:
+        start = getattr(cfg, "_backfill_start", None) or date(2010, 1, 1)
+        end = getattr(cfg, "_backfill_end", None) or shanghai_today()
+        return _backfill_chunked(cfg, dataset, start, end, get_dataset(dataset).backfill_chunk_days)
     engine = JobEngine(cfg)
     _recover_compactable_backfill_staging(engine, dataset)
     # Do not finish_run until after compact — otherwise a kill between the two
@@ -397,6 +451,8 @@ def _backfill_symbol_chunked(cfg, dataset: str, start: date, end: date, chunk_sy
                 err=True,
             )
             result = engine.run_job("backfill", steps=[dataset], backfill=True, finalize_run=False)
+            if _run_had_step_failure(engine, result["run_id"]):
+                result["status"] = "failed"
             result = _finish_backfill_run(engine, result)
             rows_read += int(result.get("rows_read", 0))
             rows_written += int(result.get("rows_written", 0))
@@ -415,8 +471,8 @@ def _backfill_symbol_chunked(cfg, dataset: str, start: date, end: date, chunk_sy
             if result["status"] == "failed":
                 status = "failed"
                 break
-            if result["status"] == "warning":
-                status = "warning" if status == "success" else status
+            if result["status"] in {"warning", "degraded"} and status == "success":
+                status = result["status"]
     finally:
         cfg.minute_bars_scope = original_scope
         cfg.minute_bars_symbols = original_symbols
@@ -455,6 +511,8 @@ def _backfill_chunked(cfg, dataset: str, start: date, end: date, chunk_days: int
         cfg._backfill_start, cfg._backfill_end = cursor, slice_end
         click.echo(f"[{dataset}] slice {cursor}..{slice_end}", err=True)
         result = engine.run_job("backfill", steps=[dataset], backfill=True, finalize_run=False)
+        if _run_had_step_failure(engine, result["run_id"]):
+            result["status"] = "failed"
         result = _finish_backfill_run(engine, result)
         rows_read += int(result.get("rows_read", 0))
         rows_written += int(result.get("rows_written", 0))
@@ -471,8 +529,10 @@ def _backfill_chunked(cfg, dataset: str, start: date, end: date, chunk_days: int
             # and the window to resume from is the one printed here.
             status = "failed"
             break
-        if result["status"] == "warning":
-            status = "warning" if status == "success" else status
+        # `degraded` is an outcome, not a synonym for success: a slice the
+        # source could not supply must not leave the sweep claiming it did.
+        if result["status"] in {"warning", "degraded"} and status == "success":
+            status = result["status"]
         cursor = slice_end + timedelta(days=1)
     return {
         "dataset": dataset,

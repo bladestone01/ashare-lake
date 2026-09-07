@@ -8,6 +8,7 @@ from cnequity.steps import capital as cap
 from cnequity.steps import http_common
 from cnequity.steps.common import (
     SnapshotBackfillError,
+    empty_day_is_expected,
     fetch_incremental_daily,
     incremental_trade_dates,
     is_trading_day,
@@ -601,108 +602,179 @@ def test_step_fund_flow_single_day_when_caught_up(tmp_path, monkeypatch):
     assert "context_updates" not in result
 
 
-def test_calendar_date_dataset_tolerates_zero_rows_on_non_trading_day(tmp_path, monkeypatch):
-    import dataclasses
-
-    cfg = Config(data_root=tmp_path / "data")
-    _seed_trading_calendar(cfg, date(2024, 6, 28), date(2024, 7, 1))
-    # 2024-06-30 is Sunday (non-trading day)
-    assert not is_trading_day(cfg, date(2024, 6, 30))
-    from cnequity.domain.datasets import DATASETS
-
-    monkeypatch.setitem(
-        DATASETS,
-        "announcement_index",
-        dataclasses.replace(DATASETS["announcement_index"], reconciliation_lookback_days=0),
+def _announcement_row(day: date) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "announcement_id": [f"A-{day.isoformat()}"],
+            "symbol": ["600519.SH"],
+            "title": ["公告"],
+            "announce_date": [day],
+            "category": ["其他"],
+            "url": ["/a.pdf"],
+        }
     )
-    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 29))
+
+
+def test_one_unreadable_day_no_longer_discards_the_rest_of_the_window(tmp_path):
+    """A 30-day reconciliation tail must not go blind over one bad day.
+
+    `announcement_index` re-reads the last 30 days on every run, so a day the
+    source refuses used to fail the step — and with it every other day in that
+    window — until the bad day rolled out of the tail.
+    """
+    cfg = Config(data_root=tmp_path / "data")
+    broken = date(2024, 6, 26)
+    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 25))
+
+    def _fetch(day: date) -> pl.DataFrame:
+        if day == broken:
+            raise RuntimeError("CNINFO announcement pagination failed for szse page 1")
+        return _announcement_row(day)
 
     df, findings = fetch_incremental_daily(
+        cfg, "announcement_index", date(2024, 6, 28), _fetch, date_col="announce_date"
+    )
+
+    assert broken not in df["announce_date"].to_list()
+    assert df.height >= 1
+    failed = next(f for f in findings if f["check"] == "fetch_failed_days")
+    assert failed["severity"] == "error"
+    assert failed["sample_dates"] == [broken.isoformat()]
+    assert "pagination failed" in failed["errors"][0]
+
+
+def test_a_failed_day_publishes_the_others_and_reports_degraded(tmp_path):
+    cfg = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
+    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 25))
+
+    def _fetch(day: date) -> pl.DataFrame:
+        if day == date(2024, 6, 26):
+            raise RuntimeError("source refused the day")
+        return _announcement_row(day)
+
+    result = http_common.run_incremental_fetched(
         cfg,
+        date(2024, 6, 28),
+        "run-partial-window",
         "announcement_index",
-        date(2024, 6, 30),
-        lambda d: pl.DataFrame(),
-        allow_empty=False,
+        _fetch,
+        source="cninfo",
         date_col="announce_date",
     )
-    assert df.is_empty()
-    assert findings == []
+
+    # `degraded`, not `warning`: the complete days publish, because holding
+    # them back is what turned one bad day into a blind dataset.
+    assert result["status"] == "degraded"
+    assert result["rows_written"] >= 1
+    checks = {f["check"] for f in result["context_updates"]["audit_findings"]}
+    assert "fetch_failed_days" in checks
 
 
-def test_calendar_date_dataset_fails_loud_on_trading_day_zero_rows(tmp_path, monkeypatch):
-    import dataclasses
-
+def test_a_window_that_fails_entirely_still_fails_loud(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    _seed_trading_calendar(cfg, date(2024, 6, 28), date(2024, 7, 1))
-    # 2024-06-28 is Friday (trading day)
-    assert is_trading_day(cfg, date(2024, 6, 28))
-    from cnequity.domain.datasets import DATASETS
+    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 25))
 
-    monkeypatch.setitem(
-        DATASETS,
-        "announcement_index",
-        dataclasses.replace(DATASETS["announcement_index"], reconciliation_lookback_days=0),
-    )
-    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 27))
+    def _fetch(day: date) -> pl.DataFrame:
+        raise RuntimeError("cninfo down")
 
-    with pytest.raises(RuntimeError, match="announcement_index: no rows returned for 2024-06-28"):
+    with pytest.raises(RuntimeError, match="cninfo down"):
         fetch_incremental_daily(
-            cfg,
-            "announcement_index",
-            date(2024, 6, 28),
-            lambda d: pl.DataFrame(),
-            allow_empty=False,
-            date_col="announce_date",
+            cfg, "announcement_index", date(2024, 6, 28), _fetch, date_col="announce_date"
         )
 
 
-def test_calendar_date_dataset_multi_day_with_weekend_empty_and_valid_rows(tmp_path, monkeypatch):
-    import dataclasses
-
+def test_a_dataset_without_a_reconciliation_tail_keeps_failing_loud(tmp_path):
+    """Nothing would come back for the hole, so the window stays all-or-nothing."""
     cfg = Config(data_root=tmp_path / "data")
-    _seed_trading_calendar(cfg, date(2024, 6, 28), date(2024, 7, 1))
-    # 2024-06-28 Friday (watermark)
-    # 2024-06-29 Saturday: has rows
-    # 2024-06-30 Sunday: 0 rows (non-trading day, tolerated)
-    # 2024-07-01 Monday: has rows
-    from cnequity.domain.datasets import DATASETS
+    _seed_trading_calendar(cfg, date(2024, 6, 24), date(2024, 6, 28))
+    StateStore(cfg.meta_root).set_date("margin_trading", date(2024, 6, 25))
 
-    monkeypatch.setitem(
-        DATASETS,
-        "announcement_index",
-        dataclasses.replace(DATASETS["announcement_index"], reconciliation_lookback_days=0),
-    )
+    def _fetch(day: date) -> pl.DataFrame:
+        if day == date(2024, 6, 27):
+            raise RuntimeError("source refused the day")
+        return pl.DataFrame({"trade_date": [day], "symbol": ["600519.SH"], "value": [1.0]})
+
+    with pytest.raises(RuntimeError, match="source refused the day"):
+        fetch_incremental_daily(cfg, "margin_trading", date(2024, 6, 28), _fetch)
+
+
+def test_a_closed_day_with_no_disclosures_is_not_a_failed_fetch(tmp_path):
+    """A weekend is walked (companies do file on Saturdays) but may be empty.
+
+    `announcement_index` steps through calendar days, so its window contains
+    days the exchanges never opened. Market-wide zero disclosures on such a day
+    is the ordinary case — failing the step there took `capital` down with it
+    and blocked every dependent step for the day.
+    """
+    cfg = Config(data_root=tmp_path / "data")
+    _seed_trading_calendar(cfg, date(2024, 6, 24), date(2024, 7, 1))
     StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 28))
+    saturday, sunday, monday = date(2024, 6, 29), date(2024, 6, 30), date(2024, 7, 1)
+    fetched: list[date] = []
 
-    def mock_fetch(d: date) -> pl.DataFrame:
-        if d == date(2024, 6, 29):
-            return pl.DataFrame(
-                {
-                    "announcement_id": ["sat-1"],
-                    "announce_date": [d],
-                    "title": ["Saturday announcement"],
-                }
-            )
-        elif d == date(2024, 6, 30):
-            return pl.DataFrame()
-        elif d == date(2024, 7, 1):
-            return pl.DataFrame(
-                {
-                    "announcement_id": ["mon-1"],
-                    "announce_date": [d],
-                    "title": ["Monday announcement"],
-                }
-            )
-        return pl.DataFrame()
+    def _fetch(day: date) -> pl.DataFrame:
+        fetched.append(day)
+        return pl.DataFrame() if day == sunday else _announcement_row(day)
 
     df, findings = fetch_incremental_daily(
-        cfg,
-        "announcement_index",
-        date(2024, 7, 1),
-        mock_fetch,
-        allow_empty=False,
-        date_col="announce_date",
+        cfg, "announcement_index", monday, _fetch, date_col="announce_date"
     )
-    assert df.height == 2
-    assert sorted(df["announcement_id"].to_list()) == ["mon-1", "sat-1"]
+
+    # The tail is walked day by day, weekend included.
+    assert fetched[-3:] == [saturday, sunday, monday]
+    published = df["announce_date"].to_list()
+    assert saturday in published and monday in published
+    assert sunday not in published
+    # Not a coverage gap and not a dense-empty day: nothing was missed.
     assert findings == []
+
+
+def test_a_session_with_no_disclosures_still_fails_loud(tmp_path):
+    """The empty-day gate stays where it catches a broken source."""
+    cfg = Config(data_root=tmp_path / "data")
+    _seed_trading_calendar(cfg, date(2024, 6, 24), date(2024, 6, 28))
+    StateStore(cfg.meta_root).set_date("announcement_index", date(2024, 6, 26))
+
+    def _fetch(day: date) -> pl.DataFrame:
+        return pl.DataFrame() if day == date(2024, 6, 27) else _announcement_row(day)
+
+    with pytest.raises(RuntimeError, match="no rows returned for 2024-06-27"):
+        fetch_incremental_daily(
+            cfg, "announcement_index", date(2024, 6, 28), _fetch, date_col="announce_date"
+        )
+
+
+def test_a_session_scoped_dataset_never_tolerates_an_empty_day(tmp_path):
+    """The tolerance is declared per dataset, not inherited by every feed."""
+    cfg = Config(data_root=tmp_path / "data")
+    _seed_trading_calendar(cfg, date(2024, 6, 24), date(2024, 6, 28))
+    StateStore(cfg.meta_root).set_date("margin_trading", date(2024, 6, 27))
+    assert not empty_day_is_expected(cfg, "margin_trading", date(2024, 6, 30))
+
+    def _fetch(day: date) -> pl.DataFrame:
+        return pl.DataFrame()
+
+    with pytest.raises(RuntimeError, match="margin_trading: no rows returned"):
+        fetch_incremental_daily(cfg, "margin_trading", date(2024, 6, 28), _fetch)
+
+
+def test_a_live_page_that_comes_back_empty_still_fails_loud(tmp_path):
+    """`flash_news_wire` is calendar-scoped too, but it is one live page.
+
+    Zero items on that page says something about the page, not about the
+    calendar, so the tolerance above must not reach it — an empty success would
+    leave the dataset unregistered in curated and quietly fail lake health.
+    """
+    cfg = Config(data_root=tmp_path / "data")
+    _seed_trading_calendar(cfg, date(2024, 6, 24), date(2024, 7, 1))
+    sunday = date(2024, 6, 30)
+    assert not empty_day_is_expected(cfg, "flash_news_wire", sunday)
+
+    with pytest.raises(RuntimeError, match="flash_news_wire: no rows returned"):
+        fetch_incremental_daily(
+            cfg,
+            "flash_news_wire",
+            sunday,
+            lambda day: pl.DataFrame(),
+            date_col="publish_date",
+        )

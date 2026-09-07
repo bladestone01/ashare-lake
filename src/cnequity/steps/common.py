@@ -14,7 +14,7 @@ import polars as pl
 from cnequity.adapters.calendar.holidays_cn import CLOSED_DATES
 from cnequity.adapters.tdx_protocol.client import fetch_instruments
 from cnequity.config import Config
-from cnequity.domain.datasets import DATASETS, fetch_semantics
+from cnequity.domain.datasets import DATASETS, calendar_scope_datasets, fetch_semantics
 from cnequity.domain.frames import with_columns_unless_blank
 from cnequity.domain.market_time import A_SHARE_FINAL_AT, shanghai_now
 from cnequity.domain.schemas import data_version_for, with_provenance
@@ -26,6 +26,16 @@ logger = logging.getLogger(__name__)
 
 INCREMENTAL_LOOKBACK_DAYS = 5
 BACKFILL_START = date(2016, 1, 1)
+
+# These feeds are rolling *calendar*-date disclosures.  A weekend or exchange
+# holiday can still contain a publication, so using ``list_trading_dates``
+# here would silently make those rows impossible to fetch.  The membership is
+# declared per dataset in ``domain/datasets`` (``session_scope="calendar"``)
+# rather than listed here, so one registry entry decides the incremental walk,
+# the empty-day guard below, and which steps the events job may schedule.
+# Everything else keeps the trading-day contract that market observations such
+# as bars, flow and breadth depend on.
+CALENDAR_DATE_DATASETS = calendar_scope_datasets()
 
 
 def reject_unfinished_eod_window(
@@ -58,14 +68,6 @@ def reject_unfinished_eod_window(
         f"(now {local_now.strftime('%H:%M:%S')}); refusing to stage an "
         "in-progress observation. Re-run after the cutoff."
     )
-
-
-# These feeds are rolling *calendar*-date disclosures.  A weekend or exchange
-# holiday can still contain a publication, so using ``list_trading_dates``
-# here would silently make those rows impossible to fetch.  Keep this small
-# and explicit rather than weakening the trading-day contract for market
-# observations such as bars, flow, and breadth.
-CALENDAR_DATE_DATASETS = frozenset({"announcement_index", "regulatory_events"})
 
 
 class SnapshotBackfillError(RuntimeError):
@@ -298,15 +300,33 @@ def list_trading_dates(config: Config, start: date, end: date) -> list[date]:
     )
 
 
+def walks_calendar_days(dataset: str) -> bool:
+    """True when the incremental walk asks this source for one calendar day at a time.
+
+    Both halves matter. The date axis has to be the natural calendar
+    (``session_scope``), and the source has to be queried *per day* rather than
+    read as one live page: a page that comes back empty is evidence about the
+    page, never about the calendar, so a live snapshot keeps its fail-loud
+    contract on an empty response whatever day it is.
+    """
+    return dataset in CALENDAR_DATE_DATASETS and fetch_semantics(dataset) == "by_date"
+
+
 def incremental_trade_dates(config: Config, dataset: str, trade_date: date) -> list[date]:
     """Dates to fetch for a daily dataset: [watermark+1, trade_date].
 
     Event calendars use literal calendar dates because disclosures are not
     constrained to exchange sessions.  All other by-date datasets retain the
     strict curated trading-session walk.
+
+    A calendar-scoped *snapshot* feed keeps the trading-day walk here even so:
+    its only request is the run day, and the older days in the window exist
+    solely to be reported as coverage gaps.  Widening that list would turn
+    every weekend into a warning for a lake whose news sweep runs on weekdays,
+    which says nothing about the day being fetched.
     """
     start = incremental_window(config, dataset, trade_date)
-    if dataset in CALENDAR_DATE_DATASETS:
+    if walks_calendar_days(dataset):
         return [start + timedelta(days=offset) for offset in range((trade_date - start).days + 1)]
     return list_trading_dates(config, start, trade_date)
 
@@ -340,6 +360,18 @@ def is_trading_day(config: Config, trade_date: date) -> bool:
             "refusing to classify it by weekday"
         )
     return bool(day_cal["is_trading"][0])
+
+
+def empty_day_is_expected(config: Config, dataset: str, day: date) -> bool:
+    """True when *dataset* returning zero rows for *day* proves nothing is wrong.
+
+    A calendar-scoped feed is walked day by day precisely because it publishes
+    outside exchange sessions — but a Sunday or a holiday with no disclosure at
+    all is the normal case for the market as a whole, not a failed fetch. The
+    strict non-empty gate stays exactly where it earns its keep: on a session
+    the market did hold, where zero rows means the source is broken.
+    """
+    return walks_calendar_days(dataset) and not is_trading_day(config, day)
 
 
 def _coverage_gap_findings(dataset: str, gap_dates: list[date]) -> list[dict]:
@@ -393,6 +425,37 @@ def _dense_empty_day_finding(dataset: str, empty_days: list[date]) -> dict:
         "days_empty": len(empty_days),
         "sample_dates": [d.isoformat() for d in empty_days[:8]],
     }
+
+
+def _fetch_failed_day_finding(dataset: str, failures: list[tuple[date, str]]) -> dict:
+    """Record days the source could not be read, so a hole is never silent."""
+    days = [day for day, _ in failures]
+    return {
+        "dataset": dataset,
+        "severity": "error",
+        "check": "fetch_failed_days",
+        "message": (
+            f"{dataset}: {len(failures)} day(s) could not be fetched "
+            f"({', '.join(day.isoformat() for day in days[:8])}); the rest of the "
+            "window was staged and these are retried while they remain in the "
+            "reconciliation window"
+        ),
+        "days_failed": len(failures),
+        "sample_dates": [day.isoformat() for day in days[:8]],
+        "errors": [f"{day.isoformat()}: {error}" for day, error in failures[:8]],
+    }
+
+
+def _reconciliation_window_retries(dataset: str) -> bool:
+    """Whether *dataset* re-reads a rolling tail on every incremental run.
+
+    Only such a dataset may stage the days around one it could not read: its
+    next runs come back for the failed day on their own. Everything else keeps
+    the fail-loud contract, because staging past an unread day there would
+    advance the watermark over a hole nothing would ever revisit.
+    """
+    spec = DATASETS.get(dataset)
+    return int(getattr(spec, "reconciliation_lookback_days", 0) or 0) > 0
 
 
 def _validate_trade_date(
@@ -450,9 +513,11 @@ def fetch_incremental_daily(
                 "(live page stamped with trade_date; historical values unavailable)"
             )
         frame = fetch_fn(trade_date)
-        if frame.is_empty() and not allow_empty:
-            if dataset in CALENDAR_DATE_DATASETS and not is_trading_day(config, trade_date):
-                return pl.DataFrame(), []
+        if (
+            frame.is_empty()
+            and not allow_empty
+            and not empty_day_is_expected(config, dataset, trade_date)
+        ):
             raise RuntimeError(f"{dataset}: no rows returned for {trade_date.isoformat()}")
         _validate_trade_date(frame, dataset, trade_date, date_col=date_col)
         return frame, []
@@ -479,17 +544,33 @@ def fetch_incremental_daily(
 
     frames: list[pl.DataFrame] = []
     empty_days: list[date] = []
+    failed_days: list[tuple[date, str]] = []
+    first_failure: Exception | None = None
+    fetched_days = 0
+    # One unreadable day used to discard the whole window, so a single bad day
+    # inside a 30-day reconciliation tail blinded the dataset until it rolled
+    # out of that tail. Isolate the days from each other; the guard above keeps
+    # this to datasets whose own window comes back for the failure.
+    tolerate_failed_day = _reconciliation_window_retries(dataset)
     for d in fetch_dates:
-        part = fetch_fn(d)
+        try:
+            part = fetch_fn(d)
+        except Exception as exc:  # noqa: BLE001 — re-raised below when total
+            if not tolerate_failed_day:
+                raise
+            first_failure = first_failure or exc
+            failed_days.append((d, str(exc)))
+            logger.warning("%s: %s could not be fetched: %s", dataset, d.isoformat(), exc)
+            continue
+        fetched_days += 1
         if part.is_empty():
+            if empty_day_is_expected(config, dataset, d):
+                # The exchanges never opened: nothing was filed market-wide and
+                # there is nothing to publish. Move on without a finding — the
+                # day is not a gap, and calling it one would bury the real ones.
+                logger.debug("%s: %s is not a session and returned no rows", dataset, d)
+                continue
             if not allow_empty:
-                if dataset in CALENDAR_DATE_DATASETS and not is_trading_day(config, d):
-                    logger.info(
-                        "%s: 0 rows returned for non-trading calendar date %s (tolerated)",
-                        dataset,
-                        d.isoformat(),
-                    )
-                    continue
                 raise RuntimeError(f"{dataset}: no rows returned for {d.isoformat()}")
             spec = DATASETS.get(dataset)
             if spec is not None and spec.coverage_mode == "session_dense":
@@ -501,8 +582,14 @@ def fetch_incremental_daily(
         # offending response can no longer be attributed to one request.
         _validate_trade_date(part, dataset, d, date_col=date_col)
         frames.append(part)
+    if first_failure is not None and fetched_days == 0:
+        # Nothing was readable: that is a source outage, not one bad day, and
+        # there is no partial result worth keeping.
+        raise first_failure
     if empty_days:
         findings.append(_dense_empty_day_finding(dataset, empty_days))
+    if failed_days:
+        findings.append(_fetch_failed_day_finding(dataset, failed_days))
     if not frames:
         return pl.DataFrame(), findings
     combined = pl.concat(frames, how="diagonal_relaxed")
@@ -979,6 +1066,7 @@ def walk_day_backfill(
     flush_days: int = 60,
     existing_dates_fn: Callable[[list[date]], set[date]] | None = None,
     calendar_days: bool = False,
+    allow_empty_days: bool = False,
     publish_fn: Callable[[pl.DataFrame, str], object] | None = None,
 ) -> dict:
     """Walk trading days for a dataset whose fetch answers one day at a time.
@@ -1090,7 +1178,7 @@ def walk_day_backfill(
             )
     flush()
 
-    if empty_days:
+    if empty_days and not allow_empty_days:
         logger.warning(
             "%s backfill: %d trading day(s) returned no rows (e.g. %s) — "
             "left absent; a rerun retries them",
@@ -1101,11 +1189,12 @@ def walk_day_backfill(
     result = {
         "rows_read": rows_written,
         "rows_written": rows_written,
-        "days_fetched": len(todo) - len(empty_days),
+        "days_fetched": len(todo) if allow_empty_days else len(todo) - len(empty_days),
         "days_skipped": len(days) - len(todo),
-        "days_empty": len(empty_days),
+        "days_empty": 0 if allow_empty_days else len(empty_days),
+        "days_confirmed_empty": len(empty_days) if allow_empty_days else 0,
     }
-    if empty_days:
+    if empty_days and not allow_empty_days:
         # Keep direct step calls truthful as well as engine-managed calls. The
         # engine promotes ``days_empty`` to warning, but callers that invoke a
         # backfill step directly would otherwise receive ``success`` while

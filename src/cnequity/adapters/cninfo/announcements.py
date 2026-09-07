@@ -38,7 +38,64 @@ logger = logging.getLogger(__name__)
 
 _CNINFO_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 _PAGE_SIZE = 30
+#: The site section this endpoint is read through. Not a market selector.
+_CNINFO_COLUMN = "szse"
 
+# The server answers at most 100 pages (3000 rows) for any one query: page 101
+# silently replays page 1 while ``totalpages`` keeps reporting the real count
+# (measured 2026-08-28: 6537 rows, ``totalpages=217``, page 101 == page 1). A
+# dense disclosure day therefore cannot be read as a single query, and the
+# repeated-page guard alone would only turn that into a failed step.
+#
+# What makes such a day retrievable is a *filter that partitions it*. These are
+# the axes this walk may split on, tried in the order below, and each split is
+# accepted only when the deduplicated identities of its buckets reconcile
+# exactly to the parent query's ``totalRecordNum``. Coverage is proven per day,
+# per split, from the source's own count — the lists here are a mechanism for
+# reaching rows, never permission to publish part of a day.
+#
+# ``column`` is deliberately absent: it is not a partition at all. Live probes
+# return the identical all-market result for ``szse``, ``sse`` and ``bj``, so
+# walking more than one of them is the same day fetched twice.
+
+#: Market boards. Measured to sum exactly to the unfiltered total on every day
+#: probed (2010, 2015, 2018, 2026), so this is the first and cheapest split.
+_CNINFO_MARKET_PLATES: tuple[str, ...] = ("sz", "sh", "bj")
+
+#: Sub-boards, for a market that is itself too dense. ``szzx`` (中小板) merged
+#: into ``szmb`` in 2021 and answers 0 for later days; it stays for history.
+_CNINFO_PLATE_BOARDS: dict[str, tuple[str, ...]] = {
+    "sz": ("szmb", "szzx", "szcy"),
+    "sh": ("shmb", "shkcp"),
+}
+
+#: CSRC 行业门类 A–S. Also measured to sum exactly to the parent total, and it
+#: cuts the dominant board differently from the disclosure categories below.
+_CNINFO_TRADES: tuple[str, ...] = (
+    "农、林、牧、渔业",
+    "采矿业",
+    "制造业",
+    "电力、热力、燃气及水生产和供应业",
+    "建筑业",
+    "批发和零售业",
+    "交通运输、仓储和邮政业",
+    "住宿和餐饮业",
+    "信息传输、软件和信息技术服务业",
+    "金融业",
+    "房地产业",
+    "租赁和商务服务业",
+    "科学研究和技术服务业",
+    "水利、环境和公共设施管理业",
+    "居民服务、修理和其他服务业",
+    "教育",
+    "卫生和社会工作",
+    "文化、体育和娱乐业",
+    "综合",
+)
+
+#: Disclosure categories — the last resort, because an announcement can carry
+#: more than one and a few carry none, so this cover reconciles less often
+#: than the ones above.
 _CNINFO_CATEGORIES: tuple[str, ...] = (
     "category_ndbg_szsh",
     "category_bndbg_szsh",
@@ -67,11 +124,15 @@ _CNINFO_CATEGORIES: tuple[str, ...] = (
     "category_tbclts_szsh",
     "category_tszlq_szsh",
 )
+#: Request-body keys this walk may set to narrow a query, in the order they
+#: appear in a bucket identity.
+_PARTITION_AXES: tuple[str, ...] = ("plate", "trade", "category")
+_BUCKET_SEPARATOR = "|"
 
 # The checkpoint must be tied to the request/normalization contract.  Bumping
 # this value forces a clean walk instead of mixing rows fetched under an older
 # CNINFO response shape with the current parser.
-CNINFO_SOURCE_REVISION = "cninfo-hisAnnouncement-v2"
+CNINFO_SOURCE_REVISION = "cninfo-hisAnnouncement-v4"
 
 # Keep a single date-range walk bounded.  CNINFO has been observed to replay
 # page 1 indefinitely under load; broad ranges can therefore be safely split
@@ -255,6 +316,11 @@ def _validate_source_date_range(item: dict, start: date, end: date, *, column: s
             None,
         )
         raise RuntimeError(f"CNINFO {column} row has invalid announcement date {raw!r}") from exc
+    if source_date is None and start != end:
+        raise RuntimeError(
+            f"CNINFO {column} row is missing announcement date in broad range "
+            f"{start.isoformat()}..{end.isoformat()}"
+        )
     if source_date is not None and not (start <= source_date <= end):
         raise RuntimeError(
             f"CNINFO {column} row date {source_date.isoformat()} is outside "
@@ -337,12 +403,15 @@ class _NeedDateSplit(RuntimeError):
 
 def _pagination_total_records(data: dict, *, column: str, page: int) -> int | None:
     """Read optional record totals used to reconcile unique primary keys."""
+    values: dict[str, int] = {}
     for key in (
         "total",
         "totalCount",
         "totalcount",
         "totalRecords",
         "totalrecords",
+        "totalRecordNum",
+        "totalrecordnum",
         "recordCount",
         "recordcount",
         "count",
@@ -366,7 +435,28 @@ def _pagination_total_records(data: dict, *, column: str, page: int) -> int | No
             raise RuntimeError(
                 f"CNINFO {key} for {column} page {page} is not a non-negative integer"
             )
-        return total
+        values[key] = total
+    if not values:
+        return None
+    if len(set(values.values())) != 1:
+        rendered = ", ".join(f"{key}={value}" for key, value in values.items())
+        raise RuntimeError(f"CNINFO record totals disagree for {column} page {page}: {rendered}")
+    # CNINFO's current wire contract names this field totalRecordNum.  The
+    # aliases remain readable for old captures, but can no longer override a
+    # conflicting authoritative value.
+    for key in ("totalRecordNum", "totalrecordnum"):
+        if key in values:
+            return values[key]
+    return next(iter(values.values()))
+
+
+def _pagination_total_record_num(data: dict, *, column: str, page: int) -> int | None:
+    """Return CNINFO's authoritative current-contract record count, if present."""
+    for key in ("totalRecordNum", "totalrecordnum"):
+        if key not in data or data[key] is None or str(data[key]).strip() == "":
+            continue
+        # The general parser performs type/range and cross-alias validation.
+        return _pagination_total_records(data, column=column, page=page)
     return None
 
 
@@ -374,24 +464,96 @@ def _checkpoint_key(column: str, start: date, end: date) -> str:
     return f"{column}:{start.isoformat()}:{end.isoformat()}"
 
 
-def _cninfo_bucket_request(bucket: str) -> tuple[str, str]:
-    if bucket.startswith("category_"):
-        return "szse", bucket
-    return bucket, ""
+class PartitionCoverageError(RuntimeError):
+    """A candidate split did not provably cover the query it replaced.
+
+    Distinct from a transport or contract failure: it means *this* cover is
+    unusable, so the caller may try the next axis instead of giving up. What it
+    never means is that the shortfall can be published.
+    """
 
 
-def _truncation_finding(*, dataset: str, bucket: str, page: int) -> dict[str, Any]:
-    return {
-        "dataset": dataset,
-        "severity": "warning",
-        "check": "cninfo_truncation_at_100_pages",
-        "message": (
-            f"CNINFO {dataset} {bucket} hit the server's 100-page cap at page {page}; "
-            f"rows past page {page - 1} are not fetchable for this bucket"
-        ),
-        "bucket": bucket,
-        "page": page,
-    }
+def _bucket_column(column: str, filters: Mapping[str, str] | None) -> str:
+    """Encode the applied filters into the checkpoint / archive identity."""
+    suffix = "".join(
+        f"{_BUCKET_SEPARATOR}{axis}={filters[axis]}"
+        for axis in _PARTITION_AXES
+        if filters and filters.get(axis)
+    )
+    return f"{column}{suffix}"
+
+
+def _bucket_parts(value: str) -> tuple[str, dict[str, str]]:
+    column, _, encoded = value.partition(_BUCKET_SEPARATOR)
+    filters: dict[str, str] = {}
+    for part in encoded.split(_BUCKET_SEPARATOR) if encoded else ():
+        axis, separator, filter_value = part.partition("=")
+        if separator and filter_value:
+            filters[axis] = filter_value
+    return column, filters
+
+
+def _partition_axis(parent: Mapping[str, str], child: Mapping[str, str]) -> str | None:
+    """The single axis a child bucket refines, or ``None`` if it is not one."""
+    changed = [axis for axis in _PARTITION_AXES if child.get(axis) != parent.get(axis)]
+    return changed[0] if len(changed) == 1 else None
+
+
+def _partition_candidates(filters: Mapping[str, str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Covers still available for a cell, cheapest and most reliable first.
+
+    Each entry replaces one query with a set of narrower ones. ``plate``
+    appears twice because a market that is itself too dense splits again into
+    its own boards; the rest are orthogonal filters that have not been applied
+    to this cell yet.
+    """
+    candidates: list[tuple[str, tuple[str, ...]]] = []
+    plate = filters.get("plate")
+    if plate is None:
+        candidates.append(("plate", _CNINFO_MARKET_PLATES))
+    elif plate in _CNINFO_PLATE_BOARDS:
+        candidates.append(("plate", _CNINFO_PLATE_BOARDS[plate]))
+    if "trade" not in filters:
+        candidates.append(("trade", _CNINFO_TRADES))
+    if "category" not in filters:
+        candidates.append(("category", _CNINFO_CATEGORIES))
+    # An axis with no values cannot cover anything; offering it would only
+    # turn a real split into an empty one.
+    return tuple((axis, values) for axis, values in candidates if values)
+
+
+def _reconcile_partition_rows(
+    rows: list[dict],
+    *,
+    expected_total: int,
+    label: str,
+    column: str,
+    day: date,
+    axis: str,
+    required_identities: set[str] | None = None,
+) -> list[dict]:
+    """Prove that one split's buckets cover the query they replaced."""
+
+    by_identity: dict[str, dict] = {}
+    for row in rows:
+        identity = _announcement_id(row)
+        if identity is None:
+            raise PartitionCoverageError(
+                f"CNINFO {label} {axis} coverage for {column} {day} contains an unkeyed row"
+            )
+        by_identity[str(identity)] = row
+    if len(by_identity) != expected_total:
+        raise PartitionCoverageError(
+            f"CNINFO {label} {axis} coverage for {column} {day} returned "
+            f"{len(by_identity)} unique rows; unfiltered total is {expected_total}"
+        )
+    missing_control = set(required_identities or ()) - set(by_identity)
+    if missing_control:
+        raise PartitionCoverageError(
+            f"CNINFO {label} {axis} coverage for {column} {day} replaced "
+            f"{len(missing_control)} identity/identities observed in the unfiltered control"
+        )
+    return list(by_identity.values())
 
 
 def _empty_checkpoint(identity: str, *, source_revision: str | None = None) -> dict[str, Any]:
@@ -464,7 +626,10 @@ def _checkpoint_running_is_fresh(
     if ttl_days is None:
         return True
     raw_timestamp = (
-        record.get("updated_at") or record.get("started_at") or (checkpoint or {}).get("updated_at")
+        record.get("failed_at")
+        or record.get("updated_at")
+        or record.get("started_at")
+        or (checkpoint or {}).get("updated_at")
     )
     if not isinstance(raw_timestamp, str):
         return False
@@ -557,6 +722,10 @@ def _cninfo_archive(
         capture_scope=scope,
         capture_nonce=nonce,
     )
+    # Persisted archive lineage is deliberately distinct from the ephemeral
+    # evidence nonce. It lets offline replay keep both exchange columns and
+    # every recursive slice inside one top-level fetch invocation.
+    archive._invocation_id = uuid.uuid4().hex
     return archive if archive.enabled else None
 
 
@@ -673,6 +842,8 @@ def _best_effort_pagination_metadata(
             "totalcount",
             "totalRecords",
             "totalrecords",
+            "totalRecordNum",
+            "totalrecordnum",
             "recordCount",
             "recordcount",
             "count",
@@ -732,6 +903,9 @@ def _archive_cninfo_response(
         end=end,
         capture_id=capture_id,
     )
+    invocation_id = str(getattr(archive, "_invocation_id", "") or "")
+    if invocation_id:
+        pagination["invocation_id"] = invocation_id
     pagination["attempt"] = attempt
     http_metadata = _response_http_metadata(
         response,
@@ -855,7 +1029,7 @@ def _fetch_page_slice(
     raw_archive: RawPayloadArchive | None = None,
     run_id: str | None = None,
     request_scope: str | None = None,
-    findings: list[dict[str, Any]] | None = None,
+    filters: Mapping[str, str] | None = None,
 ) -> list[dict]:
     """Fetch one bounded slice, recursively splitting unsafe walks."""
     if start > end:
@@ -867,12 +1041,12 @@ def _fetch_page_slice(
             f"CNINFO {label} pagination exceeded split depth for "
             f"{start.isoformat()}..{end.isoformat()}"
         )
-    request_column, category = _cninfo_bucket_request(column)
-    truncated = False
 
     state = checkpoint or _empty_checkpoint(label, source_revision=source_revision)
     slices = state.setdefault("slices", {})
-    key = _checkpoint_key(column, start, end)
+    filters = dict(filters or {})
+    bucket_column = _bucket_column(column, filters)
+    key = _checkpoint_key(bucket_column, start, end)
     record = slices.get(key)
     if (
         isinstance(record, dict)
@@ -895,6 +1069,7 @@ def _fetch_page_slice(
                 "unique_keys": [],
                 "page_signatures": [],
                 "expected_total": None,
+                "authoritative_total": None,
                 "reported_pages": None,
                 "completed_at": None,
                 "raw_row_count": 0,
@@ -911,10 +1086,17 @@ def _fetch_page_slice(
         and record.get("status") == "complete"
         and not refresh
         and _checkpoint_completed_is_fresh(record, ttl_days=checkpoint_ttl_days)
-        and _checkpoint_archive_reusable(record, raw_archive)
     ):
+        # The archives are verified for their own sake, not for the answer:
+        # a tampered sidecar has to stop the run rather than be quietly
+        # replaced by a fresh fetch. Whether the rows may be replayed is a
+        # separate question, and under an archive it is always no — a new
+        # invocation has a new evidence lineage, so these sidecars cannot back
+        # what this capture publishes (the split and running branches below
+        # rebuild for the same reason).
+        _checkpoint_archive_reusable(record, raw_archive)
         rows = record.get("rows", [])
-        if isinstance(rows, list):
+        if raw_archive is None and isinstance(rows, list):
             if metrics is not None:
                 metrics["checkpoint_slices"] = int(metrics.get("checkpoint_slices", 0)) + 1
             return [row for row in rows if isinstance(row, dict)]
@@ -933,6 +1115,7 @@ def _fetch_page_slice(
                 "unique_keys": [],
                 "page_signatures": [],
                 "expected_total": None,
+                "authoritative_total": None,
                 "reported_pages": None,
                 "completed_at": None,
                 "raw_row_count": 0,
@@ -944,12 +1127,89 @@ def _fetch_page_slice(
             }
         )
 
+    if (
+        isinstance(record, dict)
+        and record.get("status") == "failed"
+        and not _checkpoint_running_is_fresh(
+            record,
+            checkpoint=state,
+            ttl_days=checkpoint_ttl_days,
+        )
+    ):
+        # Failed slices obey the same TTL as interrupted running slices. Once
+        # expired, their accepted pages may not be mixed with a corrected
+        # provider response.
+        record.update(
+            {
+                "status": "running",
+                "next_page": 1,
+                "pages": 0,
+                "rows": [],
+                "unique_keys": [],
+                "page_signatures": [],
+                "expected_total": None,
+                "authoritative_total": None,
+                "reported_pages": None,
+                "completed_at": None,
+                "raw_row_count": 0,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "source_revision": source_revision,
+                "raw_archives": [],
+                "capture_id": uuid.uuid4().hex,
+            }
+        )
+        record.pop("failure_reason", None)
+        record.pop("failure_page", None)
+        record.pop("failed_at", None)
+        _write_checkpoint(checkpoint_path, state)
+    elif isinstance(record, dict) and record.get("status") == "failed":
+        # A single-day slice cannot be made safer by another date split, but
+        # it can still be retried after the provider recovers.  Keep the
+        # accepted rows/page boundary and make the transition explicit so a
+        # checkpoint reader never mistakes this terminal observation for a
+        # completed slice.  The next invocation resumes at ``next_page``.
+        record["status"] = "running"
+        record.pop("failure_reason", None)
+        record.pop("failure_page", None)
+        record.pop("failed_at", None)
+        _write_checkpoint(checkpoint_path, state)
+
+    # An interrupted partition. Unlike a date split, this parent cannot be
+    # resumed from its children: proving a cover needs the identities the
+    # *unfiltered* query returned, and those live only in the capped walk that
+    # triggered the split. So the walk is repeated — deliberately, not by
+    # falling through an unrecognised status — and the buckets it reaches are
+    # still individually checkpointed underneath.
+    if isinstance(record, dict) and str(record.get("status", "")).endswith("_split"):
+        record.update(
+            {
+                "status": "running",
+                "next_page": 1,
+                "pages": 0,
+                "rows": [],
+                "unique_keys": [],
+                "page_signatures": [],
+                "expected_total": None,
+                "authoritative_total": None,
+                "reported_pages": None,
+                "completed_at": None,
+                "raw_row_count": 0,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "raw_archives": [],
+                "capture_id": uuid.uuid4().hex,
+            }
+        )
+        _write_checkpoint(checkpoint_path, state)
+
     # A previously split parent can be resumed without requesting its broad
     # page again. Child records carry their own progress/checkpoints.
     if isinstance(record, dict) and record.get("status") == "split":
-        if raw_archive is not None and not _checkpoint_archive_reusable(record, raw_archive):
-            # An old split checkpoint without page evidence must be rebuilt at
-            # the parent so the split-triggering response is archived too.
+        if raw_archive is not None:
+            # A new archive invocation has a new evidence lineage. Rebuild the
+            # parent and all descendants in this capture rather than combining
+            # an old split-triggering page with newly resumed children.
             record.update(
                 {
                     "status": "running",
@@ -959,6 +1219,7 @@ def _fetch_page_slice(
                     "unique_keys": [],
                     "page_signatures": [],
                     "expected_total": None,
+                    "authoritative_total": None,
                     "reported_pages": None,
                     "completed_at": None,
                     "raw_row_count": 0,
@@ -993,7 +1254,7 @@ def _fetch_page_slice(
                 raw_archive=raw_archive,
                 run_id=run_id,
                 request_scope=request_scope,
-                findings=findings,
+                filters=filters,
             ) + _fetch_page_slice(
                 client,
                 start=mid + timedelta(days=1),
@@ -1012,7 +1273,7 @@ def _fetch_page_slice(
                 raw_archive=raw_archive,
                 run_id=run_id,
                 request_scope=request_scope,
-                findings=findings,
+                filters=filters,
             )
 
     if not isinstance(record, dict):
@@ -1026,12 +1287,14 @@ def _fetch_page_slice(
             "unique_keys": [],
             "page_signatures": [],
             "expected_total": None,
+            "authoritative_total": None,
             "reported_pages": None,
             "completed_at": None,
             "raw_row_count": 0,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "source_revision": source_revision,
+            "filters": dict(filters),
             "raw_archives": [],
             "capture_id": uuid.uuid4().hex,
         }
@@ -1041,7 +1304,10 @@ def _fetch_page_slice(
         # A running checkpoint from before per-page archival must not resume
         # from its normalized rows when raw evidence is required.  Restarting
         # page 1 re-establishes a complete audit trail.
-        if raw_archive is not None and not _checkpoint_archive_reusable(record, raw_archive):
+        if raw_archive is not None:
+            # The new invocation has a new evidence nonce. Historic sidecars
+            # remain valid audit records, but cannot prove rows published by
+            # this capture, so rebuild a complete active receipt from page 1.
             record.update(
                 {
                     "status": "running",
@@ -1051,6 +1317,7 @@ def _fetch_page_slice(
                     "unique_keys": [],
                     "page_signatures": [],
                     "expected_total": None,
+                    "authoritative_total": None,
                     "reported_pages": None,
                     "completed_at": None,
                     "raw_row_count": 0,
@@ -1067,11 +1334,163 @@ def _fetch_page_slice(
     seen_signatures = set(str(value) for value in record.get("page_signatures", []))
     expected_total = record.get("expected_total")
     expected_total = int(expected_total) if expected_total is not None else None
+    authoritative_total = record.get("authoritative_total")
+    authoritative_total = int(authoritative_total) if authoritative_total is not None else None
     reported_pages = record.get("reported_pages")
     reported_pages = int(reported_pages) if reported_pages is not None else None
 
     def split_or_raise(reason: str) -> list[dict]:
         if start >= end:
+            splittable = authoritative_total is not None and (
+                "exceeded" in reason
+                or "repeated page" in reason
+                or "no unique-key progress" in reason
+                or "does not match reported total" in reason
+            )
+            if splittable:
+                # The unfiltered walk reached the server's cap, so it is a
+                # *control*, not a result: every identity it did return must
+                # still be present after the split, or the split answered a
+                # different question.
+                control_identities: set[str] = set()
+                for control_row in [*raw_rows, *batch]:
+                    _validate_source_date(control_row, start, column=column)
+                    control_identity = _announcement_id(control_row)
+                    if control_identity is None:
+                        raise RuntimeError(
+                            f"CNINFO {label} unfiltered control for {bucket_column} {start} "
+                            "contains an unkeyed row"
+                        )
+                    control_identities.add(str(control_identity))
+                coverage_failure: PartitionCoverageError | None = None
+                for axis, values in _partition_candidates(filters):
+                    record["status"] = f"{axis}_split"
+                    record["rows"] = []
+                    record["next_page"] = 1
+                    record["pages"] = 0
+                    record["unique_keys"] = []
+                    record["page_signatures"] = []
+                    record["control_total"] = authoritative_total
+                    record["reported_pages"] = reported_pages
+                    record["raw_row_count"] = 0
+                    record["completed_at"] = None
+                    _write_checkpoint(checkpoint_path, state)
+                    bucket_rows: list[dict] = []
+                    try:
+                        for value in values:
+                            bucket_rows.extend(
+                                _fetch_page_slice(
+                                    client,
+                                    start=start,
+                                    end=end,
+                                    column=column,
+                                    label=label,
+                                    config=config,
+                                    metrics=metrics,
+                                    checkpoint=state,
+                                    checkpoint_path=checkpoint_path,
+                                    max_pages_per_slice=max_pages_per_slice,
+                                    depth=depth + 1,
+                                    refresh=refresh,
+                                    checkpoint_ttl_days=checkpoint_ttl_days,
+                                    source_revision=source_revision,
+                                    raw_archive=raw_archive,
+                                    run_id=run_id,
+                                    request_scope=request_scope,
+                                    filters={**filters, axis: value},
+                                )
+                            )
+                        reconciled = _reconcile_partition_rows(
+                            bucket_rows,
+                            expected_total=authoritative_total,
+                            label=label,
+                            column=bucket_column,
+                            day=start,
+                            axis=axis,
+                            required_identities=control_identities,
+                        )
+                    except PartitionCoverageError as exc:
+                        # This cover cannot prove it read the whole day — but a
+                        # different filter may still partition it, so try the
+                        # next axis before failing the slice.
+                        coverage_failure = exc
+                        if metrics is not None:
+                            metrics.setdefault("partition_rejected", []).append(
+                                {"axis": axis, "reason": str(exc)}
+                            )
+                        continue
+                    except Exception as exc:
+                        record["status"] = "failed"
+                        record["failure_reason"] = f"{axis} partition failed: {exc}"
+                        record["failure_page"] = 1
+                        record["failed_at"] = datetime.now(timezone.utc).isoformat()
+                        record["next_page"] = 1
+                        record["rows"] = []
+                        _write_checkpoint(checkpoint_path, state)
+                        raise
+                    record["status"] = "complete"
+                    record["rows"] = reconciled
+                    record["next_page"] = 1
+                    record["pages"] = 0
+                    record["unique_keys"] = sorted(str(_announcement_id(row)) for row in reconciled)
+                    record["page_signatures"] = []
+                    record["expected_total"] = authoritative_total
+                    record["authoritative_total"] = authoritative_total
+                    record["raw_row_count"] = len(reconciled)
+                    record["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    record["partition_strategy"] = axis
+                    _write_checkpoint(checkpoint_path, state)
+                    if metrics is not None:
+                        metrics["partition_splits"] = int(metrics.get("partition_splits", 0)) + 1
+                        metrics["partition_buckets"] = int(
+                            metrics.get("partition_buckets", 0)
+                        ) + len(values)
+                        metrics.setdefault("partition_axes", []).append(axis)
+                    return reconciled
+                if coverage_failure is not None:
+                    record["status"] = "failed"
+                    record["failure_reason"] = str(coverage_failure)
+                    record["failure_page"] = 1
+                    record["failed_at"] = datetime.now(timezone.utc).isoformat()
+                    record["next_page"] = 1
+                    record["rows"] = []
+                    _write_checkpoint(checkpoint_path, state)
+                    raise coverage_failure
+
+            # A repeated page or a max-page boundary on one calendar day has
+            # no narrower date interval to fall back to. Persist the exact
+            # resumable boundary and a terminal reason before raising: this is
+            # an operator-visible failed slice, never a silently truncated
+            # success, and a later run can retry the same page.
+            # Only failures at the current, unaccepted page can safely resume
+            # there. Whole-slice contract failures (row-count mismatch or a
+            # page cap) invalidate already accepted rows and must restart at
+            # page 1 after the provider/configuration is corrected.
+            resume_current_page = (
+                "repeated page" in reason
+                or "no unique-key progress" in reason
+                or "empty page before the reported end" in reason
+            )
+            record["status"] = "failed"
+            record["failure_reason"] = reason
+            record["failure_page"] = page if resume_current_page else 1
+            record["failed_at"] = datetime.now(timezone.utc).isoformat()
+            record["rows"] = raw_rows if resume_current_page else []
+            record["next_page"] = (
+                max(1, int(record.get("next_page", page))) if resume_current_page else 1
+            )
+            record["pages"] = (
+                max(0, int(record.get("pages", page - 1))) if resume_current_page else 0
+            )
+            record["unique_keys"] = sorted(seen_keys) if resume_current_page else []
+            record["page_signatures"] = sorted(seen_signatures) if resume_current_page else []
+            record["expected_total"] = expected_total if resume_current_page else None
+            record["authoritative_total"] = authoritative_total if resume_current_page else None
+            record["reported_pages"] = reported_pages if resume_current_page else None
+            record["raw_row_count"] = len(raw_rows) if resume_current_page else 0
+            _write_checkpoint(checkpoint_path, state)
+            if metrics is not None:
+                metrics["terminal_failures"] = int(metrics.get("terminal_failures", 0)) + 1
             raise RuntimeError(
                 f"CNINFO {label} pagination failed for {column} page {page}: {reason}"
             )
@@ -1081,6 +1500,7 @@ def _fetch_page_slice(
         record["unique_keys"] = []
         record["page_signatures"] = []
         record["expected_total"] = None
+        record["authoritative_total"] = None
         record["reported_pages"] = None
         record["completed_at"] = None
         record["raw_row_count"] = 0
@@ -1106,6 +1526,7 @@ def _fetch_page_slice(
             raw_archive=raw_archive,
             run_id=run_id,
             request_scope=request_scope,
+            filters=filters,
         ) + _fetch_page_slice(
             client,
             start=mid + timedelta(days=1),
@@ -1124,20 +1545,21 @@ def _fetch_page_slice(
             raw_archive=raw_archive,
             run_id=run_id,
             request_scope=request_scope,
+            filters=filters,
         )
 
     while True:
         payload = {
             "pageNum": page,
             "pageSize": _PAGE_SIZE,
-            "column": request_column,
+            "column": column,
             "tabName": "fulltext",
-            "plate": "",
+            "plate": filters.get("plate", ""),
             "stock": "",
             "searchkey": "",
             "secid": "",
-            "category": category,
-            "trade": "",
+            "category": filters.get("category", ""),
+            "trade": filters.get("trade", ""),
             "seDate": f"{start.strftime('%Y-%m-%d')}~{end.strftime('%Y-%m-%d')}",
         }
         try:
@@ -1148,7 +1570,7 @@ def _fetch_page_slice(
                 kwargs["config"] = config
             if raw_archive is not None:
                 kwargs["on_response"] = (
-                    lambda response, parsed, attempt, _archive=raw_archive, _record=record, _label=label, _payload=payload, _column=column, _page=page, _start=start, _end=end, _run_id=run_id, _request_scope=request_scope: (
+                    lambda response, parsed, attempt, _archive=raw_archive, _record=record, _label=label, _payload=payload, _column=bucket_column, _page=page, _start=start, _end=end, _run_id=run_id, _request_scope=request_scope: (
                         _archive_cninfo_response(
                             _archive,
                             record=_record,
@@ -1172,6 +1594,7 @@ def _fetch_page_slice(
             has_more = _pagination_has_more(data, column=column, page=page)
             has_more_present = data.get("hasMore") is not None
             page_total = _pagination_total_records(data, column=column, page=page)
+            page_authoritative_total = _pagination_total_record_num(data, column=column, page=page)
             if expected_total is None:
                 expected_total = page_total
             elif page_total is not None and page_total != expected_total:
@@ -1179,10 +1602,25 @@ def _fetch_page_slice(
                     f"CNINFO {label} total record count changed for {column} "
                     f"slice {start.isoformat()}..{end.isoformat()}"
                 )
-            if batch and total_pages == 0 and not category:
+            if authoritative_total is None:
+                authoritative_total = page_authoritative_total
+            elif (
+                page_authoritative_total is not None
+                and page_authoritative_total != authoritative_total
+            ):
+                raise RuntimeError(
+                    f"CNINFO {label} totalRecordNum changed for {column} "
+                    f"slice {start.isoformat()}..{end.isoformat()}"
+                )
+            if batch and total_pages == 0 and (page_authoritative_total or 0) > _PAGE_SIZE:
+                # ``totalpages`` is floor(totalRecordNum / _PAGE_SIZE), so 0 is
+                # the ordinary answer for a bucket holding fewer than one full
+                # page — every small ``category`` bucket reports it. It is only
+                # a contradiction when the source itself claims more records
+                # than a single page could carry.
                 raise RuntimeError(
                     f"CNINFO {label} for {column} page {page} declared totalpages=0 "
-                    "but returned rows"
+                    f"but reports {page_authoritative_total} records"
                 )
             if isinstance(total_pages, int):
                 if reported_pages is None:
@@ -1192,22 +1630,11 @@ def _fetch_page_slice(
                         f"CNINFO {label} totalpages changed for {column} "
                         f"slice {start.isoformat()}..{end.isoformat()}"
                     )
-                if total_pages > max_pages_per_slice and not (category and start == end):
+                if total_pages > max_pages_per_slice:
                     return split_or_raise(f"slice exceeded {max_pages_per_slice} reported pages")
             if batch:
                 page_signature = _pagination_page_signature(batch)
                 if page_signature in seen_signatures:
-                    if category and start == end:
-                        truncated = True
-                        if findings is not None:
-                            findings.append(
-                                _truncation_finding(
-                                    dataset=label,
-                                    bucket=column,
-                                    page=page,
-                                )
-                            )
-                        break
                     return split_or_raise("pagination repeated page")
                 seen_signatures.add(page_signature)
                 page_keys = {
@@ -1231,12 +1658,21 @@ def _fetch_page_slice(
             # evidence.  Preserve the concrete error and never substitute an
             # unarchived network retry.
             raise
+        except PartitionCoverageError:
+            # Raised by ``split_or_raise`` after it has already recorded this
+            # slice's terminal state. Re-wrapping it here would overwrite that
+            # with a page-level failure that resumes mid-walk.
+            raise
         except RuntimeError as exc:
             # Validation/pagination contract errors are safe split candidates
             # for a broad range. Transport failures remain fail-loud and keep
             # the current page in the checkpoint for a later resume.
             message = str(exc)
-            if "repeated page" in message or "no unique-key progress" in message:
+            if (
+                "repeated page" in message
+                or "no unique-key progress" in message
+                or (start < end and ("announcement date" in message or "row date" in message))
+            ):
                 return split_or_raise(message)
             record["rows"] = raw_rows
             record["next_page"] = page
@@ -1244,6 +1680,7 @@ def _fetch_page_slice(
             record["unique_keys"] = sorted(seen_keys)
             record["page_signatures"] = sorted(seen_signatures)
             record["expected_total"] = expected_total
+            record["authoritative_total"] = authoritative_total
             record["reported_pages"] = reported_pages
             record["raw_row_count"] = len(raw_rows)
             _write_checkpoint(checkpoint_path, state)
@@ -1257,6 +1694,7 @@ def _fetch_page_slice(
             record["unique_keys"] = sorted(seen_keys)
             record["page_signatures"] = sorted(seen_signatures)
             record["expected_total"] = expected_total
+            record["authoritative_total"] = authoritative_total
             record["reported_pages"] = reported_pages
             record["raw_row_count"] = len(raw_rows)
             _write_checkpoint(checkpoint_path, state)
@@ -1277,31 +1715,25 @@ def _fetch_page_slice(
         record["unique_keys"] = sorted(seen_keys)
         record["page_signatures"] = sorted(seen_signatures)
         record["expected_total"] = expected_total
+        record["authoritative_total"] = authoritative_total
         record["reported_pages"] = reported_pages
         record["raw_row_count"] = len(raw_rows)
         _write_checkpoint(checkpoint_path, state)
         if metrics is not None:
             metrics["pages"] = int(metrics.get("pages", 0)) + 1
-        if isinstance(total_pages, int) and page >= total_pages:
-            break
-        # A reported page count is authoritative for continuation. Only use a
-        # record total as an early stop when the endpoint omitted totalpages;
-        # otherwise a stale low count could silently truncate later pages.
+        # The record total is what the slice is reconciled against, so it also
+        # decides when the walk is done.
         if expected_total is not None and len(raw_rows) >= expected_total:
-            if total_pages is None:
-                break
+            break
+        # ``totalpages`` is floor(totalRecordNum / _PAGE_SIZE): the final
+        # partial page is not counted at all. Measured 2026-01-01 — 1375 rows,
+        # ``totalpages=45``, and page 46 holding the last 25 with
+        # ``hasMore=false``. Stopping at the reported count would therefore
+        # drop the tail of almost every day, so it can only end a walk that has
+        # no record total to go by.
+        if expected_total is None and isinstance(total_pages, int) and page >= total_pages:
+            break
         if page >= max_pages_per_slice:
-            if category and start == end:
-                truncated = True
-                if findings is not None:
-                    findings.append(
-                        _truncation_finding(
-                            dataset=label,
-                            bucket=column,
-                            page=page + 1,
-                        )
-                    )
-                break
             return split_or_raise(f"slice exceeded {max_pages_per_slice} pages")
         if isinstance(total_pages, int):
             page += 1
@@ -1318,21 +1750,23 @@ def _fetch_page_slice(
     # malformed response (for example total=1 with two distinct rows) pass as
     # complete.  Legitimate duplicate identities remain valid because both
     # raw rows still count toward the reported total.
-    if not truncated and expected_total is not None and len(raw_rows) != expected_total:
+    if expected_total is not None and len(raw_rows) != expected_total:
         return split_or_raise(
             f"raw row count {len(raw_rows)} does not match reported total {expected_total} "
             f"(unique keys={len(seen_keys)})"
         )
-    record["status"] = "truncated" if truncated else "complete"
+    record["status"] = "complete"
     record["rows"] = raw_rows
     record["next_page"] = page + 1
     record["pages"] = page
     record["unique_keys"] = sorted(seen_keys)
     record["page_signatures"] = sorted(seen_signatures)
     record["expected_total"] = expected_total
+    record["authoritative_total"] = authoritative_total
     record["reported_pages"] = reported_pages
     record["raw_row_count"] = len(raw_rows)
     record["completed_at"] = datetime.now(timezone.utc).isoformat()
+    record.pop("partition_strategy", None)
     _write_checkpoint(checkpoint_path, state)
     if metrics is not None:
         metrics["slices_completed"] = int(metrics.get("slices_completed", 0)) + 1
@@ -1368,7 +1802,6 @@ def fetch_cninfo_rows(
     raw_archive: RawPayloadArchive | None = None,
     run_id: str | None = None,
     request_scope: str | None = None,
-    findings: list[dict[str, Any]] | None = None,
 ) -> list[dict]:
     """Fetch raw rows over a date range with safe recursive slicing.
 
@@ -1423,6 +1856,7 @@ def fetch_cninfo_rows(
             raw_archive._capture_source = "cninfo"
             raw_archive._capture_scope = request_scope
             raw_archive._capture_nonce = nonce
+            raw_archive._invocation_id = uuid.uuid4().hex
     if raw_archive is not None and not raw_archive.enabled:
         raw_archive = None
     if metrics is not None:
@@ -1432,29 +1866,29 @@ def fetch_cninfo_rows(
         metrics.setdefault("started_at", datetime.now().astimezone().isoformat())
     started = time.perf_counter()
     try:
-        rows: list[dict] = []
-        for column in _CNINFO_CATEGORIES:
-            rows.extend(
-                _fetch_page_slice(
-                    client,
-                    start=start,
-                    end=end,
-                    column=column,
-                    label=label,
-                    config=config,
-                    metrics=metrics,
-                    checkpoint=checkpoint,
-                    checkpoint_path=path,
-                    max_pages_per_slice=max_pages_per_slice,
-                    refresh=refresh,
-                    checkpoint_ttl_days=checkpoint_ttl_days,
-                    source_revision=source_revision,
-                    raw_archive=raw_archive,
-                    run_id=run_id,
-                    request_scope=request_scope,
-                    findings=findings,
-                )
-            )
+        # One walk, not one per exchange: ``column`` selects a site section,
+        # not a market. Live probes return the identical all-market rows for
+        # ``szse``, ``sse`` and ``bj`` (2026-08-28: 6537 each, same first page),
+        # so the old two-column loop fetched every dense day twice and threw
+        # the duplicate away at the announcement-id dedupe.
+        rows: list[dict] = _fetch_page_slice(
+            client,
+            start=start,
+            end=end,
+            column=_CNINFO_COLUMN,
+            label=label,
+            config=config,
+            metrics=metrics,
+            checkpoint=checkpoint,
+            checkpoint_path=path,
+            max_pages_per_slice=max_pages_per_slice,
+            refresh=refresh,
+            checkpoint_ttl_days=checkpoint_ttl_days,
+            source_revision=source_revision,
+            raw_archive=raw_archive,
+            run_id=run_id,
+            request_scope=request_scope,
+        )
         if metrics is not None:
             unique_ids = {
                 identity
@@ -1507,13 +1941,30 @@ def _replay_request_context(
         raw_pagination = record.get("pagination", {})
         request = dict(raw_request) if isinstance(raw_request, Mapping) else {}
         pagination = dict(raw_pagination) if isinstance(raw_pagination, Mapping) else {}
-    request_column = str(request.get("column") or pagination.get("column") or "").strip()
-    category = str(request.get("category") or pagination.get("category") or "").strip()
-    column = category or request_column
-    date_range = str(
-        request.get("seDate")
-        or f"{pagination.get('slice_start', '')}~{pagination.get('slice_end', '')}"
+    request_column = str(request.get("column") or "").strip()
+    archived_column = str(pagination.get("column") or "").strip()
+    request_filters = {
+        axis: value for axis in _PARTITION_AXES if (value := str(request.get(axis) or "").strip())
+    }
+    request_bucket = _bucket_column(request_column, request_filters) if request_column else ""
+    if request_bucket and archived_column and request_bucket != archived_column:
+        raise RawArchiveError(
+            "CNINFO archived request filters disagree with pagination metadata: "
+            f"request={request_bucket!r}, pagination={archived_column!r}"
+        )
+    column = request_bucket or archived_column
+    request_date_range = str(request.get("seDate") or "").strip()
+    pagination_start = str(pagination.get("slice_start") or "").strip()
+    pagination_end = str(pagination.get("slice_end") or "").strip()
+    pagination_date_range = (
+        f"{pagination_start}~{pagination_end}" if pagination_start and pagination_end else ""
     )
+    if request_date_range and pagination_date_range and request_date_range != pagination_date_range:
+        raise RawArchiveError(
+            "CNINFO archived request date range disagrees with pagination metadata: "
+            f"request={request_date_range!r}, pagination={pagination_date_range!r}"
+        )
+    date_range = request_date_range or pagination_date_range
     parts = date_range.split("~", 1)
     if len(parts) != 2:
         return None
@@ -1522,9 +1973,19 @@ def _replay_request_context(
         end = date.fromisoformat(parts[1].strip()[:10])
     except ValueError:
         return None
-    raw_page = request.get("pageNum", pagination.get("page", 1))
+    request_page = request.get("pageNum")
+    pagination_page = pagination.get("page")
     try:
-        page = int(raw_page)
+        page = int(request_page if request_page is not None else pagination_page or 1)
+        if (
+            request_page is not None
+            and pagination_page is not None
+            and int(request_page) != int(pagination_page)
+        ):
+            raise RawArchiveError(
+                "CNINFO archived request page disagrees with pagination metadata: "
+                f"request={request_page!r}, pagination={pagination_page!r}"
+            )
     except (TypeError, ValueError):
         return None
     if not column or page < 1 or start > end:
@@ -1557,6 +2018,22 @@ def _replay_group_contains(
     parent: tuple[str, date, date],
     child: tuple[str, date, date],
 ) -> bool:
+    parent_column, parent_filters = _bucket_parts(parent[0])
+    child_column, child_filters = _bucket_parts(child[0])
+    if parent_column != child_column:
+        return False
+    axis = _partition_axis(parent_filters, child_filters)
+    if axis is not None and child_filters.get(axis) is not None:
+        cover = next(
+            (
+                values
+                for candidate_axis, values in _partition_candidates(parent_filters)
+                if candidate_axis == axis
+            ),
+            (),
+        )
+        if child_filters[axis] in cover:
+            return parent[1:] == child[1:]
     return (
         parent[0] == child[0]
         and parent[1] <= child[1]
@@ -1571,6 +2048,8 @@ def _replay_group_rows(
     *,
     max_pages_per_slice: int,
     active: set[tuple[str, date, date]],
+    lineage: tuple[str, str] | None = None,
+    captured_after: str | None = None,
 ) -> list[dict]:
     """Replay one archived slice using the live walk's split/stop rules."""
     if key in active:
@@ -1578,8 +2057,41 @@ def _replay_group_rows(
     active.add(key)
     try:
         pages = groups.get(key, [])
+        if lineage is not None:
+            run_id, request_scope = lineage
+            pages = [
+                item
+                for item in pages
+                if str(item.get("run_id", "")) == run_id
+                and str(item.get("request_scope", "")) == request_scope
+                and (captured_after is None or str(item.get("captured_at", "")) >= captured_after)
+            ]
         if not pages:
             raise RawArchiveError(f"CNINFO archived slice has no pages: {key!r}")
+        captures: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for item in pages:
+            captures.setdefault(
+                (str(item.get("run_id", "")), str(item.get("capture_id", ""))), []
+            ).append(item)
+        capture_candidates = [
+            items for items in captures.values() if any(int(item["page"]) == 1 for item in items)
+        ]
+        if not capture_candidates:
+            raise RawArchiveError(f"CNINFO archived slice is missing page 1: {key!r}")
+        # Do not synthesize a source observation by combining pages from
+        # different runs/captures. Prefer the newest capture that starts
+        # at page 1. Its pagination contract is validated below; if that
+        # newest observation is interrupted, replay fails closed instead
+        # of silently falling back to older source truth.
+        pages = max(
+            capture_candidates,
+            key=lambda items: max(str(item.get("captured_at", "")) for item in items),
+        )
+        selected_lineage = (
+            str(pages[0].get("run_id", "")),
+            str(pages[0].get("request_scope", "")),
+        )
+        selected_capture_end = max(str(item.get("captured_at", "")) for item in pages)
         by_page: dict[int, dict[str, Any]] = {}
         for item in pages:
             page = int(item["page"])
@@ -1588,14 +2100,46 @@ def _replay_group_rows(
             # last successfully parsed attempt is what post_with_retry would
             # have returned; retain all page observations in the archive, but
             # replay only that selected attempt.
-            if previous is None or int(item.get("attempt", 0)) >= int(previous.get("attempt", 0)):
+            if previous is None or (
+                int(item.get("attempt", 0)),
+                str(item.get("captured_at", "")),
+            ) >= (int(previous.get("attempt", 0)), str(previous.get("captured_at", ""))):
                 by_page[page] = item
         ordered = [by_page[page] for page in sorted(by_page)]
+        for item in ordered:
+            status = item.get("response_status")
+            if status is not None:
+                try:
+                    status_int = int(status)
+                except (TypeError, ValueError) as exc:
+                    raise RawArchiveError(
+                        f"CNINFO archived response status is invalid: {key!r}"
+                    ) from exc
+                if not 200 <= status_int < 300:
+                    raise RawArchiveError(
+                        f"CNINFO latest archived capture has HTTP status {status_int}: {key!r}"
+                    )
+            if item["pagination"].get("json_parsed") is False:
+                raise RawArchiveError(
+                    f"CNINFO latest archived capture has an unparsed JSON page: {key!r}"
+                )
+            response = _replay_response(store=item["store"], record=item["record"])
+            if response is None:
+                raise RawArchiveError(
+                    f"CNINFO latest archived capture JSON is not an object: {key!r}"
+                )
+            item["response"] = response
         children = sorted(
             (
                 child
                 for child in groups
                 if _replay_group_contains(key, child)
+                and any(
+                    str(item.get("run_id", "")) == selected_lineage[0]
+                    and str(item.get("request_scope", "")) == selected_lineage[1]
+                    and str(item.get("captured_at", "")) >= selected_capture_end
+                    for item in groups[child]
+                )
                 and not any(
                     child != middle
                     and _replay_group_contains(key, middle)
@@ -1605,24 +2149,177 @@ def _replay_group_rows(
             ),
             key=lambda value: (value[1], value[2]),
         )
-        split = bool(children)
+        # Historic child groups do not imply that the currently selected root
+        # capture split. Only this capture's own pagination evidence can make
+        # replay descend into its same-lineage children.
+        split = False
         signatures: set[str] = set()
+        preflight_total: int | None = None
+        preflight_authoritative_total: int | None = None
+        preflight_pages: int | None = None
+        preflight_rows = 0
+        root_terminal = False
         for item in ordered:
             batch = _announcement_batch(item["response"], column=key[0], page=item["page"])
             item["batch"] = batch
+            try:
+                reported_total = _pagination_total_records(
+                    item["response"], column=key[0], page=int(item["page"])
+                )
+                authoritative_total = _pagination_total_record_num(
+                    item["response"], column=key[0], page=int(item["page"])
+                )
+                reported_pages = _pagination_total_pages(
+                    item["response"], column=key[0], page=int(item["page"])
+                )
+                has_more = _pagination_has_more(
+                    item["response"], column=key[0], page=int(item["page"])
+                )
+            except RuntimeError as exc:
+                raise RawArchiveError(str(exc)) from exc
+            if reported_total is not None:
+                if preflight_total is None:
+                    preflight_total = reported_total
+                elif preflight_total != reported_total:
+                    raise RawArchiveError(f"CNINFO archived total changed: {key!r}")
+            if authoritative_total is not None:
+                if preflight_authoritative_total is None:
+                    preflight_authoritative_total = authoritative_total
+                elif preflight_authoritative_total != authoritative_total:
+                    raise RawArchiveError(f"CNINFO archived totalRecordNum changed: {key!r}")
+            if reported_pages is not None:
+                if preflight_pages is None:
+                    preflight_pages = reported_pages
+                elif preflight_pages != reported_pages:
+                    raise RawArchiveError(f"CNINFO archived page total changed: {key!r}")
+            if key[1] < key[2]:
+                for row in batch:
+                    try:
+                        _validate_source_date_range(row, key[1], key[2], column=key[0])
+                    except RuntimeError:
+                        # The live walker treats a broad-range date contract
+                        # failure as a split trigger. Replay may descend only
+                        # when same-lineage children fully cover the parent;
+                        # that coverage is enforced below.
+                        split = True
             signature = _pagination_page_signature(batch)
             if batch and signature in signatures:
                 split = True
             signatures.add(signature)
-            reported_pages = item["pagination"].get("reported_total_pages")
-            try:
-                if reported_pages is not None and int(reported_pages) > max_pages_per_slice:
-                    split = True
-            except (TypeError, ValueError):
-                pass
+            page = int(item["page"])
+            preflight_rows += len(batch)
+            if preflight_pages is not None and preflight_pages > max_pages_per_slice:
+                split = True
+            if not batch and (
+                (preflight_pages is not None and preflight_pages > 0 and page <= preflight_pages)
+                or (preflight_pages is None and has_more)
+            ):
+                split = True
+            # CNINFO reports ``totalpages`` as the number of *full* pages,
+            # not the last page number.  When a record total is available it
+            # is therefore the only safe completion signal: page N+1 may
+            # contain the final partial batch even when totalpages == N.
+            if preflight_total is not None and preflight_rows >= preflight_total:
+                root_terminal = True
+            elif (
+                preflight_total is None and preflight_pages is not None and page >= preflight_pages
+            ):
+                root_terminal = True
+            elif preflight_total is None and preflight_pages is None and not has_more:
+                root_terminal = True
+            if preflight_pages is None and page >= max_pages_per_slice and not root_terminal:
+                split = True
+        if (
+            root_terminal
+            and preflight_total is not None
+            and preflight_rows != preflight_total
+            and (key[1] < key[2] or preflight_authoritative_total is not None)
+        ):
+            split = True
         if split:
             if not children:
                 raise RawArchiveError(f"CNINFO archived slice cannot replay split: {key!r}")
+            parent_filters = _bucket_parts(key[0])[1]
+            partition_children = [
+                child for child in children if _bucket_parts(child[0])[1] != parent_filters
+            ]
+            if partition_children:
+                axes = {
+                    _partition_axis(parent_filters, _bucket_parts(child[0])[1])
+                    for child in partition_children
+                }
+                axis = axes.pop() if len(axes) == 1 else None
+                cover = next(
+                    (
+                        values
+                        for candidate_axis, values in _partition_candidates(parent_filters)
+                        if candidate_axis == axis
+                    ),
+                    (),
+                )
+                values = {_bucket_parts(child[0])[1].get(axis) for child in partition_children}
+                if len(partition_children) != len(children) or values != set(cover):
+                    raise RawArchiveError(
+                        "CNINFO archived partition children are incomplete after the "
+                        f"control row count does not match its total: {key!r}"
+                    )
+                if preflight_authoritative_total is None:
+                    raise RawArchiveError(
+                        "CNINFO archived partition split lacks authoritative "
+                        f"totalRecordNum: {key!r}"
+                    )
+                control_identities: set[str] = set()
+                for item in ordered:
+                    for control_row in item["batch"]:
+                        try:
+                            _validate_source_date(
+                                control_row,
+                                key[1],
+                                column=_bucket_parts(key[0])[0],
+                            )
+                        except RuntimeError as exc:
+                            raise RawArchiveError(str(exc)) from exc
+                        control_identity = _announcement_id(control_row)
+                        if control_identity is None:
+                            raise RawArchiveError(
+                                f"CNINFO archived unfiltered control has an unkeyed row: {key!r}"
+                            )
+                        control_identities.add(str(control_identity))
+                bucket_rows: list[dict] = []
+                for child in partition_children:
+                    bucket_rows.extend(
+                        _replay_group_rows(
+                            child,
+                            groups,
+                            max_pages_per_slice=max_pages_per_slice,
+                            active=active,
+                            lineage=selected_lineage,
+                            captured_after=selected_capture_end,
+                        )
+                    )
+                try:
+                    return _reconcile_partition_rows(
+                        bucket_rows,
+                        expected_total=preflight_authoritative_total,
+                        label="archived announcement",
+                        column=key[0],
+                        day=key[1],
+                        axis=str(axis),
+                        required_identities=control_identities,
+                    )
+                except RuntimeError as exc:
+                    raise RawArchiveError(str(exc)) from exc
+            coverage_cursor = key[1]
+            for child in children:
+                if child[1] != coverage_cursor:
+                    raise RawArchiveError(
+                        f"CNINFO archived split children do not fully cover parent: {key!r}"
+                    )
+                coverage_cursor = child[2] + timedelta(days=1)
+            if coverage_cursor != key[2] + timedelta(days=1):
+                raise RawArchiveError(
+                    f"CNINFO archived split children do not fully cover parent: {key!r}"
+                )
             rows: list[dict] = []
             for child in children:
                 rows.extend(
@@ -1631,43 +2328,56 @@ def _replay_group_rows(
                         groups,
                         max_pages_per_slice=max_pages_per_slice,
                         active=active,
+                        lineage=selected_lineage,
+                        captured_after=selected_capture_end,
                     )
                 )
             return rows
 
         rows = []
         expected_total: int | None = None
+        expected_pages: int | None = None
+        pagination_complete = False
         for index, item in enumerate(ordered):
             page = int(item["page"])
             if page != index + 1:
                 raise RawArchiveError(f"CNINFO archived slice is missing page {index + 1}: {key!r}")
             batch = item["batch"]
-            pagination = item["pagination"]
             rows.extend(batch)
-            reported = pagination.get("reported_total_records")
-            if reported is not None:
-                try:
-                    reported_int = int(reported)
-                except (TypeError, ValueError) as exc:
-                    raise RawArchiveError(f"CNINFO archived total is invalid: {key!r}") from exc
+            try:
+                reported_int = _pagination_total_records(item["response"], column=key[0], page=page)
+                authoritative_int = _pagination_total_record_num(
+                    item["response"], column=key[0], page=page
+                )
+                reported_pages_int = _pagination_total_pages(
+                    item["response"], column=key[0], page=page
+                )
+                has_more = _pagination_has_more(item["response"], column=key[0], page=page)
+            except RuntimeError as exc:
+                raise RawArchiveError(str(exc)) from exc
+            if reported_int is not None:
                 if expected_total is None:
                     expected_total = reported_int
                 elif expected_total != reported_int:
                     raise RawArchiveError(f"CNINFO archived total changed: {key!r}")
-            reported_pages = pagination.get("reported_total_pages")
-            if reported_pages is not None:
-                try:
-                    reported_pages_int = int(reported_pages)
-                except (TypeError, ValueError) as exc:
-                    raise RawArchiveError(
-                        f"CNINFO archived page total is invalid: {key!r}"
-                    ) from exc
-                if reported_pages_int == 0 and batch:
+            if expected_total is not None and len(rows) >= expected_total:
+                pagination_complete = True
+                break
+            if reported_pages_int is not None:
+                if reported_pages_int == 0 and batch and (authoritative_int or 0) > _PAGE_SIZE:
                     raise RawArchiveError(f"CNINFO archived page total is zero with rows: {key!r}")
-                if page >= reported_pages_int:
+                if expected_pages is None:
+                    expected_pages = reported_pages_int
+                elif expected_pages != reported_pages_int:
+                    raise RawArchiveError(f"CNINFO archived page total changed: {key!r}")
+                if expected_total is None and page >= expected_pages:
+                    pagination_complete = True
                     break
-            has_more_present = "has_more" in pagination
-            has_more = pagination.get("has_more", False)
+                # With a record total, keep walking toward that total. Without
+                # one, the explicit page count is the best available contract;
+                # an early hasMore=false cannot hide a missing reported page.
+                continue
+            has_more_present = item["response"].get("hasMore") is not None
             if not has_more:
                 if not has_more_present and len(batch) >= _PAGE_SIZE:
                     if index + 1 >= len(ordered):
@@ -1675,7 +2385,12 @@ def _replay_group_rows(
                             f"CNINFO archived slice is missing a full-page tail: {key!r}"
                         )
                     continue
+                pagination_complete = True
                 break
+        if ordered and not pagination_complete:
+            raise RawArchiveError(
+                f"CNINFO archived slice is missing page {int(ordered[-1]['page']) + 1}: {key!r}"
+            )
         # Replay must enforce the same raw-row contract as the live walk.  The
         # final normalized frame may dedupe repeated announcement IDs, but
         # the archived wire rows must equal the provider's declared total.
@@ -1719,24 +2434,6 @@ def replay_cninfo_rows(
             continue
         if end is not None and slice_start > end:
             continue
-        status = (
-            record.response_status
-            if isinstance(record, RawPayloadRecord)
-            else record.get("response_status")
-        )
-        if status is not None:
-            try:
-                if not 200 <= int(status) < 300:
-                    continue
-            except (TypeError, ValueError):
-                continue
-        if pagination.get("json_parsed") is False:
-            # A failed HTTP/JSON attempt is archived for auditability, but it
-            # is not an input to the successful post_with_retry parse.
-            continue
-        response = _replay_response(store, record)
-        if response is None:
-            continue
         attempt = pagination.get("attempt", 0)
         try:
             attempt = int(attempt)
@@ -1747,13 +2444,85 @@ def replay_cninfo_rows(
             {
                 "page": page,
                 "attempt": attempt,
-                "response": response,
+                # Archive enumeration is content-address/hash ordered, not
+                # observation ordered. Use the wire timestamp as the retry
+                # tie-breaker so equal attempt numbers from later captures
+                # supersede older provider revisions deterministically.
+                "captured_at": (
+                    record.captured_at
+                    if isinstance(record, RawPayloadRecord)
+                    else str(record.get("captured_at", ""))
+                ),
+                "run_id": (
+                    str(record.run_id or "")
+                    if isinstance(record, RawPayloadRecord)
+                    else str(record.get("run_id", ""))
+                ),
+                "request_scope": (
+                    str(record.request_scope or "")
+                    if isinstance(record, RawPayloadRecord)
+                    else str(record.get("request_scope", ""))
+                ),
+                "capture_id": str(pagination.get("capture_id", "")),
+                "invocation_id": str(pagination.get("invocation_id", "")),
+                "response_status": (
+                    record.response_status
+                    if isinstance(record, RawPayloadRecord)
+                    else record.get("response_status")
+                ),
+                "record": record,
+                "store": store,
                 "request": request,
                 "pagination": pagination,
             }
         )
     if not groups:
         return []
+    invocation_items = [
+        item for items in groups.values() for item in items if str(item.get("invocation_id", ""))
+    ]
+    selected_invocation = ""
+    if invocation_items:
+        requested_start = start or min(key[1] for key in groups)
+        requested_end = end or max(key[2] for key in groups)
+
+        def invocation_declares_range(invocation_id: str) -> bool:
+            invocation_keys = {
+                key
+                for key, items in groups.items()
+                if any(str(item.get("invocation_id", "")) == invocation_id for item in items)
+            }
+            return bool(invocation_keys) and (
+                min(key[1] for key in invocation_keys) <= requested_start
+                and max(key[2] for key in invocation_keys) >= requested_end
+            )
+
+        invocation_ids = {str(item["invocation_id"]) for item in invocation_items}
+        if start is None and end is None and len(invocation_ids) > 1:
+            raise RawArchiveError(
+                "CNINFO archive contains multiple fetch invocations; an explicit replay "
+                "date range is required to prevent silent historical truncation"
+            )
+        candidates = [
+            item
+            for item in invocation_items
+            if invocation_declares_range(str(item["invocation_id"]))
+        ]
+        if not candidates:
+            raise RawArchiveError(
+                "CNINFO archive has no invocation covering requested range "
+                f"{requested_start.isoformat()}..{requested_end.isoformat()}"
+            )
+        selected_invocation = str(
+            max(candidates, key=lambda item: str(item.get("captured_at", "")))["invocation_id"]
+        )
+        groups = {
+            key: [
+                item for item in items if str(item.get("invocation_id", "")) == selected_invocation
+            ]
+            for key, items in groups.items()
+        }
+        groups = {key: items for key, items in groups.items() if items}
     roots = sorted(
         (
             key
@@ -1777,6 +2546,11 @@ def replay_cninfo_rows(
                 active=set(),
             )
         )
+    if selected_invocation and not roots:
+        # Every column value this endpoint accepts returns the same all-market
+        # result, so there is no second exchange an archive could be missing —
+        # only an archive with no replayable root at all.
+        raise RawArchiveError("CNINFO latest archived invocation has no replayable root slice")
     return rows
 
 
@@ -1791,7 +2565,7 @@ def _announcement_rows_to_frame(rows: list[dict], *, start: date, end: date) -> 
         if start == end:
             # Preserve the public single-day contract and its useful error
             # wording for callers/tests that use the legacy API.
-            _validate_source_date(item, start, column="szse/sse")
+            _validate_source_date(item, start, column=_CNINFO_COLUMN)
         try:
             source_date = _source_date(item)
         except ValueError as exc:
@@ -1810,7 +2584,10 @@ def _announcement_rows_to_frame(rows: list[dict], *, start: date, end: date) -> 
         # API contract, but cannot be assigned honestly in a broad interval.
         if source_date is None:
             if start != end:
-                continue
+                raise RawArchiveError(
+                    "CNINFO archived broad-range row is missing announcement date; "
+                    "refusing silent data loss"
+                )
             source_date = start
         _validate_source_date_range(item, start, end, column="announcement")
         sym = _symbol_from_cninfo(str(item.get("secCode", "")))
@@ -1850,7 +2627,6 @@ def fetch_announcement_index_range(
     raw_archive: RawPayloadArchive | None = None,
     run_id: str | None = None,
     request_scope: str | None = None,
-    findings: list[dict[str, Any]] | None = None,
 ) -> pl.DataFrame:
     """Fetch announcement index over ``start..end`` with resumable slicing."""
     if end is None:
@@ -1870,7 +2646,6 @@ def fetch_announcement_index_range(
         raw_archive=raw_archive,
         run_id=run_id,
         request_scope=request_scope,
-        findings=findings,
     )
     return _announcement_rows_to_frame(rows, start=start, end=end)
 
@@ -1889,10 +2664,9 @@ def fetch_announcement_index(
     raw_archive: RawPayloadArchive | None = None,
     run_id: str | None = None,
     request_scope: str | None = None,
-    findings: list[dict[str, Any]] | None = None,
 ) -> pl.DataFrame:
-    # Range pagination is shared with regulatory_events. A one-day range
-    # intentionally retains the historical exact-date validation behaviour.
+    # A one-day range intentionally retains the historical exact-date
+    # validation behaviour.
     try:
         return fetch_announcement_index_range(
             trade_date,
@@ -1908,7 +2682,6 @@ def fetch_announcement_index(
             raw_archive=raw_archive,
             run_id=run_id,
             request_scope=request_scope,
-            findings=findings,
         )
     except RuntimeError as exc:
         logger.warning("CNINFO announcement page failed: %s", exc)
@@ -1924,6 +2697,10 @@ def replay_announcement_index_range(
     max_pages_per_slice: int = _DEFAULT_MAX_PAGES_PER_SLICE,
 ) -> pl.DataFrame:
     """Rebuild announcement rows from archived CNINFO responses offline."""
+    if start is None and end is not None:
+        start = end
+    elif start is not None and end is None:
+        end = start
     raw_rows = replay_cninfo_rows(
         archive,
         "announcement_index",
@@ -1938,10 +2715,6 @@ def replay_announcement_index_range(
         if not observed:
             return pl.DataFrame()
         start, end = min(observed), max(observed)
-    elif start is None:
-        start = end
-    elif end is None:
-        end = start
     assert start is not None and end is not None
     return _announcement_rows_to_frame(raw_rows, start=start, end=end)
 

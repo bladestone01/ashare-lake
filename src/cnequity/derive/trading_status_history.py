@@ -3,18 +3,22 @@
 For feeds that omit suspended rows, a listed symbol with no bar on a trading
 day was suspended that day. Some lake sources retain an OHLC placeholder on a
 suspended day, however; those rows carry ``volume=0``. A listed symbol with no
-*traded* bar is therefore the actual evidence used here. This is authoritative
-and covers the whole bar history — filling the trading_status gap that free ST
-feeds (EastMoney's current-snapshot ST board) cannot reach.
+*traded* bar is therefore the actual evidence used here. It covers the whole
+bar history — filling the trading_status gap that free ST feeds (EastMoney's
+current-snapshot ST board) cannot reach.
 
-The derived rows are only provisional suspension evidence
-(``source=derived_bar_gap``, rank 1). They are staged into the
-``trading_status`` dataset and published by compact (`staging → compact →
-commit`) so committed readers see them and a later authority (rank 0) can
-correct them.
+Only sparse ``suspended`` rows are staged. Which row survives a primary-key
+collision is decided by ``domain/trading_status``'s evidence ranking, not by
+this module: an exchange record or a same-session board read still corrects a
+derived row, while a current-state snapshot restated onto an older session no
+longer erases one.
 
 Optional ``start`` / ``end`` bound the calendar cross-join so a 2001→today
 rebuild can run year-by-year without OOM.
+
+Only *interior* gaps are reported. Each symbol's window is clamped to its own
+first and last bar, so a session the bar feed has not delivered yet — today,
+mid-run, or after a failed ingest — cannot be mistaken for a market-wide halt.
 """
 
 from __future__ import annotations
@@ -25,15 +29,12 @@ from datetime import date, datetime
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.schemas import validate_dataframe, with_provenance
-from cnequity.domain.trading_status import (
-    DERIVED_BAR_GAP_SOURCE,
-    STATUS_SUSPENDED,
-)
+from cnequity.domain.schemas import with_provenance
+from cnequity.domain.trading_status import DERIVED_BAR_GAP_SOURCE, STATUS_SUSPENDED
 from cnequity.query.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 from cnequity.steps.common import reject_unfinished_eod_window
-from cnequity.storage import StagingWriter
+from cnequity.storage.parquet import StagingWriter
 
 logger = logging.getLogger(__name__)
 
@@ -141,28 +142,28 @@ def _suspended_pairs(
 
 def derive_suspension_history(
     config: Config,
+    run_id: str,
     *,
     start: date | None = None,
     end: date | None = None,
-    run_id: str = "derive",
-    batch_id: str | None = None,
+    batch_id: str = "derive-0",
     now: datetime | None = None,
 ) -> int:
-    """Stage derived ``suspended`` rows into trading_status. Returns row count.
+    """Stage derived ``suspended`` rows for *run_id*. Returns the row count.
 
-    Rows are written through :class:`StagingWriter` into the ``trading_status``
-    dataset under *run_id*; compact (in the same run) merges them by evidence
-    rank and publishes a committed revision. Compact is responsible for
-    partitioning by the month, deduplicating against existing authored rows,
-    and keeping the derived row only when no authority contradicts it.
+    The rows go through the ordinary ``staging -> compact -> commit`` channel
+    rather than into the mutable curated directory. Writing curated directly
+    published nothing: committed readers never saw the rows, and the next
+    compact rebuilt the partition from the committed generation and dropped
+    them again — so a `daily_bars` interior gap could never be excused by the
+    suspension that explains it, however many times the derive was re-run.
 
-    When *start* / *end* are set, only that calendar window is considered —
-    use yearly chunks for a full-history rebuild to keep the cross-join
-    bounded. Callers that schedule the derive against the current session
-    (``end == today``) must run it only once that session's bar is finalized;
-    the same unfinished-session guard as daily_bars applies here, and a daily
-    run should pass ``end`` strictly before the session whose bar is only
-    staged (not yet committed) in the same run. ``now`` is injectable for a
+    When *start* / *end* are set, only that calendar window is considered — use
+    yearly chunks for a full-history rebuild to keep the cross-join bounded.
+
+    Callers deriving against the current session (``end == today``) must run
+    this only after that session's bars are finalized; ``reject_unfinished_eod_window``
+    guards the same boundary as daily_bars. ``now`` is injectable for a
     deterministic timezone boundary in tests.
     """
     if end is not None:
@@ -180,16 +181,11 @@ def derive_suspension_history(
         pl.lit(None, dtype=pl.Boolean).alias("risk_warning"),
     )
     rows = with_provenance(rows, source=DERIVED_BAR_GAP_SOURCE, data_version="v1")
-    rows = validate_dataframe(rows, "trading_status")
-    StagingWriter(config.staging_root).write_batch(
-        "trading_status",
-        run_id,
-        batch_id or "derived-suspension",
-        rows,
-    )
+    # Merging against what is already committed is compact's job, and it uses
+    # the shared evidence ranking so a restated EastMoney snapshot cannot
+    # overwrite these rows while a genuine authority still can.
+    StagingWriter(config.staging_root).write_batch("trading_status", run_id, batch_id, rows)
     logger.info(
-        "derived %d historical suspension rows into trading_status staging for run %s",
-        rows.height,
-        run_id,
+        "staged %d derived suspension row(s) for trading_status run %s", rows.height, run_id
     )
     return rows.height

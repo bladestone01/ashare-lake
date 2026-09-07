@@ -536,50 +536,52 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     return result
 
 
-# Suspension backfill from bar gaps runs daily; a bounded trailing window
-# keeps the calendar cross-join cheap while still covering missed captions and
-# newly disclosed gaps. Deep history backfills are done through the CLI/init.
-_DAILY_DERIVE_LOOKBACK_DAYS = 30
-
-
-def _trading_status_derive_scope(config: Config, trade_date: date) -> tuple[date | None, date]:
-    """(start, end) window the derive step should scan.
-
-    A daily run must never include the *current* session: its bar is only
-    staged (compact publishes it later in this same run), so a derive reading
-    committed bars would misreport it as a suspension. End at the previous
-    calendar day and bound the scan to a trailing window. Backfill/init runs
-    follow the configured history window instead.
-    """
-    if getattr(config, "_backfill", False):
-        start = getattr(config, "_backfill_start", None)
-        end = getattr(config, "_backfill_end", None) or trade_date
-        return start, min(end, trade_date)
-    start = trade_date - timedelta(days=_DAILY_DERIVE_LOOKBACK_DAYS - 1)
-    return start, trade_date - timedelta(days=1)
+# How far back the daily run re-examines sessions for interior bar gaps. A halt
+# only becomes visible here once the symbol trades again, so the window has to
+# outlive an ordinary suspension rather than just cover the last few sessions.
+# Anything older is closed by an explicit rebuild (`cne derive trading_status`,
+# which walks the full history) — the daily step deliberately does not pay for
+# a whole-history cross-join every evening.
+DERIVE_TAIL_DAYS = 90
 
 
 @register_step("trading_status_derive", group="core", depends_on=["daily_bars"])
 def step_trading_status_derive(
     config: Config, trade_date: date, run_id: str, context: dict
 ) -> dict:
-    """Derive historical suspension rows from committed daily_bars gaps.
+    """Stage suspensions reconstructed from `daily_bars` interior gaps.
 
-    Stages `is_trading=false` rows into the trading_status dataset so the same
-    run's compact publishes them as a committed revision. Runs after daily_bars
-    (whose bars only become committed later in the run), handling a bounded
-    trailing window on daily runs and the full history window under
-    backfill/init.
+    Runs before compact so the rows are published as part of this run's
+    committed generation. Nothing here reads the mutable curated directory,
+    and compact resolves any collision with the vendor board by evidence class
+    (`domain/trading_status`), so re-running the step is a no-op rather than a
+    fight with the daily snapshot.
+
+    Today's bars are still in staging at this point, which costs nothing: a
+    halt is only visible as a gap once the symbol has traded again, so the
+    newest session never contributes a row either way.
+
+    In backfill mode — `cne backfill`, and init's `phase5_derive_and_publish`,
+    which runs after the bars have been committed — the window is dropped and
+    the whole bar history is reconstructed in one pass.
     """
     from cnequity.derive.trading_status_history import derive_suspension_history
 
-    start, end = _trading_status_derive_scope(config, trade_date)
+    start = context.get("derive_start")
+    end = context.get("derive_end")
+    full = context.get("derive_full") or getattr(config, "_backfill", False)
+    if start is None and end is None and not full:
+        start = trade_date - timedelta(days=DERIVE_TAIL_DAYS)
+        end = trade_date
     rows = derive_suspension_history(
         config,
+        run_id,
         start=start,
         end=end,
-        run_id=run_id,
-        batch_id="derived-daily",
+        # Distinct from the vendor snapshot's batch: both write the same
+        # dataset under this run_id, and a shared batch id would make one
+        # staging file overwrite the other.
+        batch_id=str(context.get("_batch_id") or "derive-0"),
     )
     return {"rows_read": rows, "rows_written": rows}
 

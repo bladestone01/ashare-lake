@@ -40,6 +40,38 @@ def test_horizon_guard_is_a_no_op_without_a_horizon():
     backfill_cmds._guard_history_horizon("minute_bars", None)
 
 
+@pytest.mark.parametrize("dataset", ["announcement_index", "regulatory_events"])
+def test_cninfo_default_backfill_is_date_chunked_without_explicit_range(dataset, monkeypatch):
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace()
+    seen: dict = {}
+
+    def _chunked(config, name, start, end, chunk_days):
+        seen.update(
+            config=config,
+            dataset=name,
+            start=start,
+            end=end,
+            chunk_days=chunk_days,
+        )
+        return {"status": "success", "rows_written": 0}
+
+    monkeypatch.setattr(backfill_cmds, "_backfill_chunked", _chunked)
+    monkeypatch.setattr(backfill_cmds, "shanghai_today", lambda: date(2026, 8, 31))
+
+    result = backfill_cmds._backfill_once(cfg, dataset)
+
+    assert result["status"] == "success"
+    assert seen == {
+        "config": cfg,
+        "dataset": dataset,
+        "start": date(2010, 1, 1),
+        "end": date(2026, 8, 31),
+        "chunk_days": 31,
+    }
+
+
 def test_earliest_available_converts_trading_days_to_calendar_days():
     spec = DatasetSpec("x", tier="L1", history_horizon_days=242)
     # A year of sessions is a calendar year, not 242 calendar days.
@@ -56,6 +88,7 @@ class FakeEngine:
         self.cfg = cfg
         self.windows: list[tuple[date, date]] = []
         self.compacted: list[str] = []
+        self.finished: list[tuple[str, str]] = []
         self.manifest = self
         FakeEngine.instances.append(self)
 
@@ -75,8 +108,21 @@ class FakeEngine:
         self.compacted.append(run_id)
         return {"rows_written": 10}
 
-    def finish_run(self, *args, **kwargs):
-        pass
+    def finish_run(self, run_id, status, *args, **kwargs):
+        self.finished.append((run_id, status))
+
+    def aggregate_run_status(self, run_id):
+        """The receipts behind the run status.
+
+        A real run records one per dataset, and a non-core step that raised
+        leaves the *run* degraded while its own receipt says failed. That
+        receipt is what `_run_had_step_failure` reads, so a fake engine has to
+        carry it too; by default there is no hidden failure.
+        """
+        return {"core_failures": [], "degraded_results": self._degraded_results(run_id)}
+
+    def _degraded_results(self, run_id):
+        return []
 
 
 @pytest.fixture(autouse=True)
@@ -509,3 +555,97 @@ def test_cli_backfill_exits_nonzero_when_the_result_is_not_success(monkeypatch):
         _backfill_argv("minute_bars", "--start", "2026-07-01", "--end", "2026-07-10"),
     )
     assert result.exit_code == 1
+
+
+class NonCoreStepRaised(FakeEngine):
+    """A run where the step raised but the tier softened the run status.
+
+    `aggregate_run_status` calls a non-core failure a degraded *run*: in the
+    daily job the other datasets still landed. 35 of the registered steps are
+    non-core, so a single-dataset sweep that read only the run status called
+    this success.
+    """
+
+    def _status(self, index):
+        return "degraded"
+
+    def _degraded_results(self, run_id):
+        return [{"dataset": "regulatory_events", "status": "failed"}]
+
+
+def test_a_non_core_slice_that_raised_fails_the_sweep_instead_of_reporting_success(
+    monkeypatch,
+):
+    monkeypatch.setattr(backfill_cmds, "JobEngine", NonCoreStepRaised)
+    cfg = type("Cfg", (), {})()
+
+    result = backfill_cmds._backfill_chunked(
+        cfg, "regulatory_events", date(2026, 7, 1), date(2026, 7, 25), chunk_days=10
+    )
+
+    assert result["status"] == "failed"
+    # Stop at the first slice rather than grinding through a systemic failure.
+    assert len(result["slices"]) == 1
+    assert result["resume_from"] == date(2026, 7, 1)
+    assert FakeEngine.instances[-1].finished == [("run-1", "failed")]
+
+
+def test_a_symbol_chunked_slice_that_raised_also_fails_the_sweep(monkeypatch):
+    monkeypatch.setattr(backfill_cmds, "JobEngine", NonCoreStepRaised)
+    monkeypatch.setattr("cnequity.steps.intraday.resolve_scope", lambda _cfg: ["600519.SH"])
+    cfg = type("Cfg", (), {"minute_bars_scope": "", "minute_bars_symbols": []})()
+
+    result = backfill_cmds._backfill_symbol_chunked(
+        cfg, "minute_bars", date(2026, 7, 1), date(2026, 7, 25), 1
+    )
+
+    assert result["status"] == "failed"
+    assert result["resume_from_symbol"] == "600519.SH"
+    assert FakeEngine.instances[-1].finished == [("run-1", "failed")]
+
+
+class DegradedWithoutFailure(FakeEngine):
+    """A slice that genuinely had nothing to do — no receipt failed.
+
+    `regulatory_events` reports this for a window that predates the
+    announcements it derives from. The sweep must carry on to the slices that
+    *are* covered, and must not call the overall result a success.
+    """
+
+    def _status(self, index):
+        return "degraded" if index == 1 else "success"
+
+
+def test_a_degraded_slice_keeps_the_sweep_going_but_not_its_success_claim(monkeypatch):
+    monkeypatch.setattr(backfill_cmds, "JobEngine", DegradedWithoutFailure)
+    cfg = type("Cfg", (), {})()
+
+    result = backfill_cmds._backfill_chunked(
+        cfg, "regulatory_events", date(2026, 7, 1), date(2026, 7, 25), chunk_days=10
+    )
+
+    assert result["status"] == "degraded"
+    assert len(result["slices"]) == 3
+    assert result["resume_from"] is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("daily_bar", "Did you mean: daily_bars"),
+        # A step name is not a backfill target; the docs say `cne backfill <dataset>`.
+        ("daily_bars_history", "Did you mean: daily_bars"),
+        ("zzzz", "unknown dataset 'zzzz'"),
+    ],
+)
+def test_a_mistyped_dataset_is_an_error_with_near_misses(name, expected):
+    """The registry lookup used to raise KeyError straight through the CLI."""
+    with pytest.raises(click.ClickException) as excinfo:
+        backfill_cmds._require_known_dataset(name)
+
+    assert expected in str(excinfo.value)
+    assert "cne status --datasets" in str(excinfo.value)
+
+
+def test_a_real_dataset_passes_the_name_check():
+    assert backfill_cmds._require_known_dataset("daily_bars") is None

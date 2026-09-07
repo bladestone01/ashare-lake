@@ -1,4 +1,4 @@
-"""The scheduled path: `run daily` and `retry`.
+"""The scheduled path: `run daily`, `run events` and `retry`.
 
 Composition of these into a day's worth of work lives in
 `scripts/daily_pipeline.sh`, not here — the CLI runs one job, the script decides
@@ -21,6 +21,7 @@ from cnequity.cli._shared import (
     _progress_logging,
     _run_status_exit_code,
     config_option,
+    parse_date_option,
 )
 from cnequity.cli.quality_cmds import _last_trading_day
 from cnequity.config import WaveConfig
@@ -108,6 +109,12 @@ def stale_fetch_plan(cfg, anchor: date) -> list[dict]:
                     return True
         return False
 
+    # `getattr`: the plan is also driven from lightweight stand-in configs
+    # (tests, tooling) that carry only the fields it reads.
+    events_owned = {
+        step for group in getattr(cfg, "events_groups", {}).values() for step in group.steps
+    }
+
     out: list[dict] = []
     for row in list_datasets(config=cfg).iter_rows(named=True):
         name = row["dataset"]
@@ -115,6 +122,12 @@ def stale_fetch_plan(cfg, anchor: date) -> list[dict]:
         if spec.layer == "derived" or name not in STEP_REGISTRY:
             continue
         if not is_dataset_enabled(name, cfg):
+            continue
+        if name in events_owned:
+            # The events job owns this feed and holds a different lock, so
+            # re-fetching it from the daily pass would ingest it concurrently
+            # with a sweep — and redundantly: every sweep re-reads its own
+            # window, which is what a stale-only pass is for.
             continue
         mode = history_mode_for(spec)
         snapshot_live = not spec.watermark and spec.fetch_semantics == "snapshot"
@@ -315,7 +328,7 @@ def _run_stale_only(
 @click.option(
     "--ignore-calendar",
     is_flag=True,
-    help="Bypass trading calendar check (execute even on weekends/holidays).",
+    help="Run even if trade_date is not a trading day (debug override).",
 )
 @click.option(
     "--repair-gaps",
@@ -352,7 +365,7 @@ def run_daily(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     engine = JobEngine(cfg)
-    td = date.fromisoformat(trade_date_str) if trade_date_str else None
+    td = parse_date_option(trade_date_str, "--trade-date")
     if stale_only:
         if group_name:
             raise click.ClickException("--stale-only picks its own steps; drop --group.")
@@ -381,10 +394,7 @@ def run_daily(
             )
         else:
             result = engine.run_job(
-                "daily",
-                trade_date=td,
-                backfill=backfill,
-                ignore_calendar=ignore_calendar,
+                "daily", trade_date=td, backfill=backfill, ignore_calendar=ignore_calendar
             )
     except RunLockError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -407,15 +417,19 @@ def run_daily(
     "--group",
     "group_name",
     default=None,
-    help="Event group: corporate_events, news_wire",
+    help="One events group from [job.events.groups] (default: every group, in order).",
 )
 @click.option(
     "--trade-date",
     "trade_date_str",
     default=None,
-    help="As-of calendar date YYYY-MM-DD (default: today).",
+    help="As-of calendar date YYYY-MM-DD (default: today). Weekends and holidays included.",
 )
-@click.option("--backfill", is_flag=True)
+@click.option(
+    "--backfill",
+    is_flag=True,
+    help="Run as backfill (no staging/compact lifecycle; writes directly to curated).",
+)
 @click.option("--quiet", is_flag=True, help="Only warnings and errors; no per-step progress.")
 def run_events(
     config_path: str,
@@ -424,62 +438,51 @@ def run_events(
     backfill: bool,
     quiet: bool,
 ):
-    """Run event-driven ingestion job (e.g. corporate_events, news_wire)."""
+    """Run the continuous event streams (disclosures, news) on the natural calendar.
+
+    These feeds publish through weekends and holidays, so this job is not gated
+    on the trading calendar and takes its own ingestion lock: it neither waits
+    for the evening batch nor is skipped when the market was closed. Each group
+    publishes what it staged through its own `compact`.
+    """
     _progress_logging(quiet)
     try:
         cfg = _cfg(config_path)
         cfg._validate_source_limits()
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if not cfg.events_groups:
+        raise click.ClickException(
+            "No [job.events.groups] in this config — see configs/cnequity.example.toml"
+        )
+    if group_name and group_name not in cfg.events_groups:
+        known = ", ".join(sorted(cfg.events_groups))
+        raise click.ClickException(f"Unknown events group: {group_name} (configured: {known})")
+
+    selected = (
+        [(group_name, cfg.events_groups[group_name])]
+        if group_name
+        else list(cfg.events_groups.items())
+    )
     engine = JobEngine(cfg)
-    td = date.fromisoformat(trade_date_str) if trade_date_str else None
+    td = parse_date_option(trade_date_str, "--trade-date")
     try:
-        if group_name:
-            group = cfg.event_groups.get(group_name)
-            if not group:
-                valid = ", ".join(cfg.event_groups.keys()) or "none configured"
-                raise click.ClickException(
-                    f"Unknown event group: {group_name}. Configured: {valid}"
-                )
-            result = engine.run_job(
-                f"events:{group_name}",
-                trade_date=td,
-                waves=[
-                    WaveConfig(
-                        name=f"group:{group_name}",
-                        parallel=getattr(group, "parallel", True),
-                        steps=group.steps,
-                    )
-                ],
-                backfill=backfill,
-                ignore_calendar=True,
-            )
-        else:
-            if not cfg.event_groups:
-                raise click.ClickException("No event groups configured under [job.events.groups]")
-            waves = [
+        result = engine.run_job(
+            f"events:{group_name}" if group_name else "events",
+            trade_date=td,
+            backfill=backfill,
+            waves=[
                 WaveConfig(
-                    name=f"group:{name}",
-                    parallel=getattr(grp, "parallel", True),
-                    steps=grp.steps,
+                    name=f"events:{name}",
+                    parallel=getattr(group, "parallel", True),
+                    steps=group.steps,
                 )
-                for name, grp in cfg.event_groups.items()
-            ]
-            result = engine.run_job(
-                "events",
-                trade_date=td,
-                waves=waves,
-                backfill=backfill,
-                ignore_calendar=True,
-            )
+                for name, group in selected
+            ],
+        )
     except RunLockError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(
-        json.dumps(
-            {"run_id": result["run_id"], "status": result["status"]},
-            indent=2,
-        )
-    )
+    click.echo(json.dumps({"run_id": result["run_id"], "status": result["status"]}, indent=2))
     exit_code = _run_status_exit_code(result["status"])
     if exit_code:
         raise SystemExit(exit_code)

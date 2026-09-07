@@ -6,10 +6,43 @@ the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-09-06
+
 ### Added
 
-- **日历日公告增量抓取容空（非交易日容忍零行）。** `announcement_index` 等日历日披露数据集在增量抓取时感知日历属性：周日或法定节假日无公告时允许 0 行跳过并记录日志，正常交易日返回 0 行继续严格抛出 `RuntimeError`（守住数据源故障的 Fail-Loud 警报防护）。
-- **CNINFO 公告按类别分桶分页。** 公告索引和监管事件改用 26 个公告类别分桶，跨桶去重；遇到服务端 100 页截断时保留可达数据并记录 `cninfo_truncation_at_100_pages` 审计告警，真实传输失败仍保持失败。
+- **`cne run events` — a job for the feeds that publish 7x24.** Disclosures and
+  news do not stop for a weekend, but `announcement_index`, `regulatory_events`,
+  `news_headlines` and `flash_news_wire` were scheduled inside `daily` groups:
+  the trading-day gate skipped the whole job on the very days they kept
+  publishing, and every `daily*` group shares one non-blocking
+  `daily_ingestion` lock, so an event sweep could only run in the gaps the
+  heavy evening groups left. They now live in `[job.events.groups]`, run on the
+  natural calendar, and take their own `events_ingestion` lock, so neither job
+  waits for or skips the other. `validate_config` keeps the split honest: an
+  events group may only schedule calendar-scoped datasets, and a step may not
+  be scheduled in both jobs. Shipped scheduling adds
+  `scripts/events_pipeline.sh` and a `com.cnequity.events` launchd agent (every
+  calendar day, no weekday filter). `sentiment_scores` stays in `research` and
+  is unaffected: it always read committed announcements and headlines out of
+  the lake, never same-run fetches. Existing configs keep working untouched —
+  the four steps go on running inside their daily groups until you move them
+  into `[job.events.groups]`, which is how `configs/cnequity.example.toml` now
+  ships them. `cne run daily --stale-only` skips whatever the events job owns,
+  so the two never re-fetch the same feed under different locks.
+- **`DatasetSpec.session_scope`** declares whether a dataset's date axis is an
+  exchange session or a natural calendar day — one registry entry now decides
+  the incremental walk, the empty-day guard and what the events job may
+  schedule, instead of three separate lists.
+- **The local dashboard has a rebuilt console shell.** Dataset state, run
+  health and operational actions now share one responsive visual hierarchy and
+  the same success/degraded/failed vocabulary as the CLI and manifest.
+- **Python 3.14 is a tested interpreter, not just an installable one.**
+  `requires-python` is `>=3.10` with no upper bound, so pip has been installing
+  this package on 3.14 since its release while CI stopped at 3.13 — the same
+  untested-claim gap the httpx floor job exists to close, one version up. 3.14
+  now runs the suite on Linux and is the interpreter the macOS job pins, and the
+  classifier says so. No source change was needed: every runtime dependency
+  imports and the full suite passes there unmodified.
 - **Checks against the bodies that publish the numbers, not a second vendor.**
   Every price arbiter in the lake compared one redistributor against another,
   which can show that two feeds do not differ but never that either is right.
@@ -104,6 +137,22 @@ the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **`regulatory_events` is derived from `announcement_index` instead of fetched
+  again.** CNINFO's endpoint has no server-side filter for it, so the dataset
+  re-issued `announcement_index`'s exact request and kept the few rows whose
+  title matched a keyword — 46 pages and 1,375 announcements for 6 events on
+  2026-01-01, and ~220 pages twice on a dense day, against a source paced at
+  one request per second. The two fetches also ran an hour apart, so the
+  datasets could disagree about the same day; now one is a projection of the
+  other. `cne backfill regulatory_events` reads the indexed announcements
+  instead of sweeping CNINFO a second time, and derives only the part of a
+  window they actually cover (see Fixed).
+- **Scheduled ingestion separates the normal daily run from late stale-data
+  recovery.** The daily launchd agent covers all six groups and no longer
+  waits inline for delayed sources; a second stale-only agent runs later.
+  Both wrappers share a non-blocking, PID-aware lock, and installation renders
+  both plists atomically with XML-safe paths.
+
 - **`trading_status` splits `status` from a new `risk_warning` column
   (ADR-0007).** `status` used to carry both the trading state and the ST / *ST
   designation, resolved by an `if/elif` in which halting won — so a halted ST
@@ -142,8 +191,10 @@ the project adheres to [Semantic Versioning](https://semver.org/).
   reachable from neither the README nor any automation — one-off tooling that a
   published CLI turns into a permanent compatibility obligation. Nothing lost a
   capability:
-    - `cne servers test` (a deprecated, hidden alias) is **removed**; use
-      `cne sources --only tdx_protocol`, which asserts real bars came back.
+    - `cne servers test` remains as a deprecated, hidden compatibility alias
+      through the 0.8.x line. It keeps the v0.7.3 payload-probe semantics and
+      warns that removal is planned for 0.9.0; use `cne sources probe --only
+      tdx_protocol` as the replacement.
     - `cne stats refresh` → `cne stats rebuild --if-stale`. Its `--force` was
       already what plain `rebuild` does. `--if-stale` cannot be combined with
       `--dataset`: it decides on the whole lake's watermark.
@@ -190,6 +241,10 @@ the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Deprecated
 
+- **`cne servers test`** remains for one minor release as a compatibility
+  spelling. It runs the same `tdx_protocol` payload probe as v0.7.3, emits both
+  a `DeprecationWarning` and a CLI warning, and is planned for removal in
+  0.9.0. Use `cne sources probe --only tdx_protocol` as the replacement.
 - **`universe="all_a"` in the query layer.** It still resolves and keeps its
   permissive legacy semantics but emits a `DeprecationWarning`; choose an
   explicit profile such as `cn_a_sh_sz_research_v1`.
@@ -199,17 +254,175 @@ the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A closed day with no disclosures is no longer a failed fetch.**
+  `announcement_index` walks calendar days, so its window contains days the
+  exchanges never opened, and a market-wide zero-row Sunday (2026-08-02, for
+  one) raised `no rows returned` — failing the step, the `capital` group, and
+  every step that depended on it. A feed that is queried one calendar day at a
+  time now tolerates an empty non-session day; on a day the market did hold,
+  zero rows still fails loud, and a live page (`flash_news_wire`) keeps failing
+  loud on any day, because an empty page says nothing about the calendar.
+- **A run killed mid-DAG is no longer retried into a `success`.** The retry
+  path only checked for never-started steps on `init` runs. A daily job killed
+  by the OOM killer left no batch at all for the steps it never reached, so the
+  ledger looked clean: `cne retry` repaired what had failed and closed the run
+  as `success` with the rest of the day silently missing. Every run now records
+  the step list it was started with (`planned_steps`), the retry runs the
+  planned steps that never started — skipping any whose input in that run is
+  still failing — and refuses to mark a run `success` while a planned step has
+  never run. Runs created before this release carry no plan and keep their old
+  behaviour rather than having one inferred from today's config.
+- **`scripts/delisted_ops.py repair` no longer treats `degraded` as success.**
+  The merge listed only `failed` and `warning`, so a `degraded` step fell
+  through onto the success branch — the same shape as the chunked backfill
+  that reported success for a sweep whose every slice had failed. Anything
+  other than success now survives the merge as a warning.
+
+- **`scripts/health_notify.sh` honours `CNE_BIN` like the pipeline that runs
+  it.** `daily_pipeline.sh` and `stale_pipeline.sh` both resolve `cne` through
+  `CNE_BIN`, the documented override; the health gate they call hardcoded the
+  repo's own `.venv`, so setting it left the alerting step probing a different
+  — or entirely absent — binary while the groups used the real one.
+  `china_egress_backfill.sh` now accepts `CNE_BIN` too, keeping its older
+  `CNE` spelling working. The daily pipeline's gate-vs-soft exit logic — the
+  code that decides whether a failure pages anyone — has tests for the first
+  time, as does the `STALE` exit code its stale probe gates on.
+
+- **Ordinary CLI mistakes stop printing Python tracebacks.** Three of the most
+  common ones raised straight through Click: a typo in any date option
+  (`date.fromisoformat`'s bare `ValueError`, from thirteen separate call
+  sites), a mistyped dataset name for `cne backfill` (a `KeyError` from the
+  registry), and a SQL error in `cne query --sql`. They are now the one-line
+  errors Click reports for every other bad input — the date says which option
+  and what shape it wants, the dataset name suggests its near misses, and
+  DuckDB's own message, which already names the line, column and near miss, is
+  kept intact.
+
+- **Naming a snapshot that does not exist is an error, not a traceback.**
+  `cne snapshot verify|restore|create` and `snapshot delta verify|apply|create`
+  printed a Python stack trace when the snapshot was missing or unreadable —
+  `export` and `import` already treated that as operator input and said so in
+  one line. They all do now, and the message names the snapshot the operator
+  typed instead of a manifest path they never wrote.
+
+- **`cne status --datasets` is readable again.** The flag is the freshness
+  probe the runbooks reach for, but `list_datasets` has grown to twenty
+  columns — contract fingerprints, revision ids, PIT storage lists — and the
+  table forced all of them into the terminal, shredding every value into
+  vertical slivers a character or two wide. It now prints what the flag
+  promises: dataset, layer, freshness, coverage range and watermark. The full
+  inventory moves to `--datasets --all-columns`; the STALE exit code that
+  scripts gate on is unchanged.
+
+- **A chunked `cne backfill` no longer reports success for a sweep that failed
+  outright.** `aggregate_run_status` deliberately calls a non-core step's
+  failure a *degraded* run rather than a failed one — in the daily job the
+  other datasets still landed and the lake stays usable — but the date- and
+  symbol-chunked sweeps only ever propagated `failed` and `warning`, so a
+  `degraded` slice left the aggregate at `success`. 35 of the 46 registered
+  steps are non-core, `announcement_index`, `financial_statement_items`,
+  `minute_bars` and `valuation_metrics` among them, so a sweep in which every
+  slice raised still printed `"status": "success"` and exited 0 — the
+  scheduled-pipeline failure mode where nothing was written and nothing said
+  so. A slice whose own receipt failed now fails the sweep and stops it with a
+  `resume_from`; a slice that was merely degraded keeps the sweep going but no
+  longer lets it claim success. The unchunked path already behaved this way.
+
+- **`cne backfill regulatory_events` no longer dies on its first slice.** The
+  CLI defaults that sweep to a 2010 floor and walks 31-day slices, stopping at
+  the first failure; the derive refuses a window with no announcements in it,
+  and its coverage guard clamped only the tail. So on any lake whose
+  announcements begin later — this project's own init starts at 2016 — slice
+  one asked for 2010, found nothing, and killed the sweep with advice to go
+  fetch disclosures that history never had. The window is now clamped at both
+  ends to what `announcement_index` actually indexed, and a slice outside that
+  range is reported as `before_source_coverage` rather than failed. A hole
+  *inside* the indexed range is still refused, and an incremental run's
+  reconciliation tail reaching past the first indexed day stays quiet — it is a
+  fixed lookback, not a coverage claim, and reporting it would leave a lake
+  younger than the tail permanently degraded.
+
+- **One unreadable day no longer blinds a whole reconciliation window.**
+  `announcement_index` re-reads the last 30 days on every run, and a single day
+  the source refused failed the step — discarding every other day in that
+  window — until the bad day rolled out of the tail. Days are now fetched
+  independently: the complete ones are staged, the failures are recorded as a
+  `fetch_failed_days` audit finding, and the step reports `degraded`. A window
+  where nothing was readable still fails loud, and a dataset with no
+  reconciliation tail keeps the all-or-nothing contract, because nothing would
+  come back for its hole.
+- **A dense disclosure day is readable again, and every day is now read to the
+  end.** `hisAnnouncement/query` returns at most 100 pages (3,000 rows) for one
+  query: `pageNum>100` silently replays page 1 while `totalpages` keeps
+  reporting the real count (measured 2026-08-28: 6,537 rows, `totalpages=217`,
+  page 101 == page 1). Two further contract facts came out of the same live
+  probe: `totalpages` is `floor(records / 30)`, so it omits the final partial
+  page (2026-01-01: 1,375 rows, `totalpages=45`, page 46 held the last 25), and
+  `column` is not an exchange selector at all — `szse`, `sse` and `bj` return
+  the identical all-market result.
+  - The walk now follows the record total rather than the page count, so the
+    tail of an ordinary day is no longer dropped, and `totalpages=0` reads as
+    "fewer than one page" instead of a contradiction.
+  - A day over the cap is split by a filter that actually partitions it —
+    `plate` market, then its boards, then CSRC industry, then disclosure
+    category — and each split is accepted only when the deduplicated buckets
+    reconcile exactly to the source's own `totalRecordNum`. A cover that cannot
+    prove coverage is skipped for the next one; when none can, the day fails
+    loudly rather than publishing the part that was reachable. Verified live:
+    2026-08-28 reads 6,537/6,537 rows through two splits.
+  - One walk per day instead of one per exchange column, halving the request
+    count for every announcement and regulatory fetch.
+- **Derived suspensions reach committed readers.** `derive_suspension_history`
+  wrote `is_trading=false` rows straight into the mutable curated directory, so
+  no committed reader ever saw them and the next compact rebuilt the partition
+  from the committed generation without them — which is why a `daily_bars`
+  interior gap could not be excused by the suspension that explained it. The
+  rows now go through `staging → compact → commit` like every other write, as a
+  registered `trading_status_derive` step in the daily job (90-day tail), a new
+  `phase5_derive_and_publish` init phase (whole history, after the bars are
+  committed), and behind `cne derive trading_status`.
+- **A restated vendor snapshot no longer erases better evidence.**
+  `trading_status` rows are now chosen by evidence class before recency, shared
+  by the polars and DuckDB read paths: an exchange record or a board read after
+  that session closed outranks a derived bar-gap suspension, which outranks a
+  current-state board stamped onto a session it never observed.
+- **CNINFO announcement and regulatory backfills are bounded, resumable and
+  fail closed.** Historical requests run in 31-day slices with range-scoped
+  checkpoints and unique staging identities. Pagination contract failures,
+  expired checkpoints, missing dates, incomplete exchange columns and partial
+  split trees can no longer publish truncated history. Exact wire archives now
+  retain a top-level invocation identity, and offline replay applies the same
+  page, date, total-count and retry-attempt rules as the live fetch without
+  mixing observations across runs, retries or date windows.
+- **Sparse event days no longer block compaction.** A successful bounded
+  CNINFO response is valid negative evidence for calendar days with no
+  announcement or regulatory event; those days are distinguished from source
+  failures instead of turning an otherwise complete backfill into a warning.
+- **Retry and receipt telemetry is truthful across adapters and orchestration.**
+  Worker/non-worker requeues and source-request retries have separate durable
+  counters, multi-slice failures retain the cumulative request total, legacy
+  manifests migrate additively, and a successful self-recording retry cannot
+  inherit the failed receipt from its previous attempt.
+
 - **Python 3.10 could not import the CNINFO adapter.** `datetime.UTC` is 3.11+;
   announcements and its tests now use `timezone.utc`, as the rest of the tree
   already does. That import is on the package path, so 3.10 CI never reached
   collection.
+- **Python 3.10 could not collect `test_contracts`.** The module imported
+  stdlib `tomllib` at the top; that module is 3.11+. The config loader and
+  the other TOML tests already fall back to `tomli`.
 - **Windows refused the raw-archive symlink-boundary fixture.** POSIX
   `rename()` replaces an empty destination directory; Windows raises
   `FileExistsError`. The test now moves the dataset directory onto a path that
   does not already exist.
 - **Windows CI flaked the cross-process rate-limiter assertion.** `time.sleep`
   returned at 48% of a 50ms interval; the floor is now 30% of 100ms — still
-  several times a no-op wait.
+  several times a no-op wait. The source-concurrency hold uses the same
+  30% floor: Windows CI measured 0.0527 against an 0.064 threshold.
+- **Windows CI executed the Unix scheduler wrappers as PE binaries.**
+  `test_scheduler_scripts` drove `.sh` entry points with `subprocess`
+  (`WinError 193`). Those invocations now skip on Windows, matching
+  `backup_meta.sh`. The launchd template assertions still run.
 - **Windows CI aborted the unit suite with `KeyboardInterrupt` after the
   process-pool rate-limiter tests.** A worker exiting on Windows can inject
   `CTRL_C_EVENT` into the parent's console group (CPython 33725); the session
@@ -1131,7 +1344,9 @@ First public release of the self-hosted A-share Parquet data layer.
 - TLS verify on by default for HTTP clients
 - Project URLs point at `rootSunc/cnequity`
 
-[Unreleased]: https://github.com/rootSunc/cnequity/compare/v0.7.2...main
+[Unreleased]: https://github.com/rootSunc/cnequity/compare/v0.8.0...main
+[0.8.0]: https://github.com/rootSunc/cnequity/compare/v0.7.3...v0.8.0
+[0.7.3]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.3
 [0.7.2]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.2
 [0.7.1]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.1
 [0.7.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.0

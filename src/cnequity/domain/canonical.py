@@ -6,9 +6,11 @@ import polars as pl
 
 from cnequity.domain.datasets import DATASETS
 from cnequity.domain.schemas import PRIMARY_KEYS
-from cnequity.domain.trading_status import evidence_rank_expr
+from cnequity.domain.trading_status import evidence_rank_expr as _trading_status_evidence_rank
 
 _SOURCE_RANK = "__canonical_source_rank"
+_EVIDENCE_RANK = "__canonical_evidence_rank"
+_HELPER_COLUMNS = (_SOURCE_RANK, _EVIDENCE_RANK)
 
 
 def _source_rank_expr(dataset: str, columns: set[str]) -> pl.Expr | None:
@@ -26,49 +28,43 @@ def _source_rank_expr(dataset: str, columns: set[str]) -> pl.Expr | None:
     return rank
 
 
-def _sort_for_canonical(frame, dataset: str):
-    """Order rows before PK collapse so ``keep="last"`` picks the intended row.
+def _evidence_rank_expr(dataset: str, schema) -> pl.Expr | None:
+    """Authority ordering that outranks recency, for datasets that need one.
 
-    Most datasets prefer the freshest observation, then source priority.
-    ``trading_status`` instead keys on :func:`status_evidence_rank`: rank 0
-    (authority) is sorted last so it survives collision with a derived
-    bar-gap suspension, and a newer ordinary current-state snapshot (rank 2)
-    can never overwrite it. Within one evidence class the newest observation
-    still wins.
+    Recency is the right default: a later fetch of the same key is normally a
+    correction. ``trading_status`` is the exception — two of its feeds report
+    current state rather than what happened in a given session, so a fresher
+    row there can be a *worse* answer. See ``domain/trading_status`` for the
+    classes and why the derived history depends on them.
     """
-    schema = frame.collect_schema()
+    if dataset == "trading_status":
+        return _trading_status_evidence_rank(schema)
+    return None
+
+
+def _sort_for_canonical(frame, dataset: str):
+    """Order by evidence class, then recency and source priority, before PK collapse."""
+    schema = frame.collect_schema() if isinstance(frame, pl.LazyFrame) else frame.schema
     columns = set(schema.names())
     sort_cols: list[str] = []
     descending: list[bool] = []
-
-    if (
-        dataset == "trading_status"
-        and "source" in columns
-        and "fetched_at" in columns
-        and isinstance(schema.get("fetched_at"), pl.Datetime)
-    ):
-        fetched_dtype = schema.get("fetched_at")
-        fetched_timezone = getattr(fetched_dtype, "time_zone", None)
-        frame = frame.with_columns(evidence_rank_expr(fetched_timezone).alias(_SOURCE_RANK))
-        sort_cols.append(_SOURCE_RANK)
-        # Lower rank is more authoritative; descending puts rank 0 last so
-        # ``unique(..., keep="last")`` keeps the authority over a derived row.
-        descending.append(True)
+    evidence = _evidence_rank_expr(dataset, schema)
+    if evidence is not None:
+        # Most significant key: a restated current-state snapshot must not win
+        # a collision just because it was fetched later.
+        frame = frame.with_columns(evidence.alias(_EVIDENCE_RANK))
+        sort_cols.append(_EVIDENCE_RANK)
+        descending.append(False)
+    if "fetched_at" in columns:
         sort_cols.append("fetched_at")
         descending.append(False)
-        sort_cols.append("source")
-        descending.append(False)
-    else:
-        if "fetched_at" in columns:
-            sort_cols.append("fetched_at")
-            descending.append(False)
-        rank = _source_rank_expr(dataset, columns)
-        if rank is not None:
-            frame = frame.with_columns(rank.alias(_SOURCE_RANK))
-            sort_cols.extend([_SOURCE_RANK, "source"])
-            # ``unique(..., keep="last")`` selects the last row after sorting.
-            # Primary therefore needs the greatest rank at the end of the sort.
-            descending.extend([False, False])
+    rank = _source_rank_expr(dataset, columns)
+    if rank is not None:
+        frame = frame.with_columns(rank.alias(_SOURCE_RANK))
+        sort_cols.extend([_SOURCE_RANK, "source"])
+        # ``unique(..., keep="last")`` selects the last row after sorting.
+        # Primary therefore needs the greatest rank at the end of the sort.
+        descending.extend([False, False])
     if "data_version" in columns:
         sort_cols.append("data_version")
         descending.append(False)
@@ -95,7 +91,7 @@ def dedupe_by_primary_key(df: pl.DataFrame, dataset: str) -> pl.DataFrame:
     if any(column in df.columns for column in ("fetched_at", "source", "data_version")):
         df = _sort_for_canonical(df, dataset)
     out = df.unique(subset=primary_key, keep="last", maintain_order=True)
-    return out.drop(_SOURCE_RANK, strict=False)
+    return out.drop(*_HELPER_COLUMNS, strict=False)
 
 
 def dedupe_lazy_by_primary_key(lf: pl.LazyFrame, dataset: str) -> pl.LazyFrame:
@@ -107,5 +103,5 @@ def dedupe_lazy_by_primary_key(lf: pl.LazyFrame, dataset: str) -> pl.LazyFrame:
     if any(column in columns for column in ("fetched_at", "source", "data_version")):
         lf = _sort_for_canonical(lf, dataset)
     return lf.unique(subset=primary_key, keep="last", maintain_order=True).drop(
-        _SOURCE_RANK, strict=False
+        *_HELPER_COLUMNS, strict=False
     )

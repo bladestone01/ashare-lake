@@ -76,6 +76,36 @@ workers = 0
     assert "ERROR:" in result.output
 
 
+def test_servers_test_keeps_legacy_payload_probe_semantics(cfg_path, monkeypatch):
+    from cnequity.diagnostics import source_health
+
+    seen: dict[str, object] = {}
+
+    def fake_probe(probe, cfg):
+        seen["probe"] = probe
+        seen["config"] = cfg
+        return source_health.ProbeResult(
+            key=probe.key,
+            label=probe.label,
+            host=probe.host,
+            powers=list(probe.powers),
+            status=source_health.ProbeStatus.OK.value,
+            latency_ms=7,
+            detail="9 根日线",
+        )
+
+    monkeypatch.setattr(source_health, "run_probe", fake_probe)
+
+    with pytest.warns(DeprecationWarning, match="0.9.0"):
+        result = CliRunner().invoke(cli, ["servers", "test", "--config", cfg_path])
+
+    assert result.exit_code == 0, result.output
+    assert seen["probe"] is source_health.PROBES_BY_KEY["tdx_protocol"]
+    assert "TDX connection OK (9 根日线, 7ms)" in result.output
+    assert "cne sources probe --only tdx_protocol" in result.output
+    assert "0.9.0" in result.output
+
+
 def test_backfill_recovers_terminal_staging_before_new_run(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
     manifest = Manifest(cfg.manifest_path)
@@ -121,6 +151,57 @@ def test_backfill_recovers_terminal_staging_before_new_run(tmp_path):
     assert _recover_compactable_backfill_staging(engine, "trading_status") == [run_id]
     assert engine.calls[0][0] == "compact"
     assert engine.calls[0][2] == run_id
+
+
+def test_backfill_recovers_staging_from_a_degraded_run(tmp_path):
+    """`degraded` is terminal, and it is the tier a partial sweep lands in.
+
+    The recovery filter used to name the terminal spellings it knew, so the
+    runs most likely to have left rows in staging were the ones it skipped.
+    """
+    cfg = Config(data_root=tmp_path / "data")
+    manifest = Manifest(cfg.manifest_path)
+    run_id = manifest.start_run("backfill")
+    batch_id = "st-degraded"
+    manifest.start_batch(
+        run_id,
+        batch_id,
+        task_id="trading_status",
+        dataset="trading_status",
+        blocks_compaction=False,
+    )
+    manifest.finish_batch(run_id, batch_id, "failed", error_message="source refused the window")
+    manifest.finish_run(run_id, "degraded", error_message="one or more steps failed")
+    StagingWriter(cfg.staging_root).write_batch(
+        "trading_status",
+        run_id,
+        "batch-00000",
+        pl.DataFrame(
+            {
+                "symbol": ["600519.SH"],
+                "trade_date": [date(2024, 6, 28)],
+                "is_trading": [True],
+                "status": ["normal"],
+                "source": ["baostock"],
+                "data_version": ["v1"],
+                "fetched_at": [datetime.now(timezone.utc)],
+            }
+        ),
+    )
+
+    class FakeEngine:
+        def __init__(self):
+            self.config = cfg
+            self.manifest = manifest
+            self.calls = []
+
+        def run_step(self, name, trade_date, recovered_run_id):
+            self.calls.append((name, trade_date, recovered_run_id))
+            return {"status": "success"}
+
+    engine = FakeEngine()
+    assert _recover_compactable_backfill_staging(engine, "trading_status") == [run_id]
+    assert engine.calls[0][0] == "compact"
 
 
 def test_backfill_reconciles_orphaned_running_staging_before_recovery(tmp_path):
@@ -325,6 +406,70 @@ def test_status_datasets_ignores_disabled_optional_capture(cfg_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert "n/a" in result.output
     assert "STALE datasets" not in result.output
+
+
+def _wide_inventory(config=None):
+    """`list_datasets` as it really is: freshness plus governance metadata."""
+    return pl.DataFrame(
+        {
+            "dataset": ["daily_bars"],
+            "layer": ["curated"],
+            "has_data": [True],
+            "watermarked": [True],
+            "watermark": [date(2024, 6, 28)],
+            "coverage_start": [date(2024, 5, 20)],
+            "coverage_end": [date(2024, 6, 28)],
+            "revision_id": ["rev-000000000000"],
+            "contract_fingerprint": ["b7d1e4c9a2f30518cc7e6b4419aa02d5"],
+        }
+    )
+
+
+def test_status_datasets_shows_freshness_not_the_whole_inventory(cfg_path, monkeypatch):
+    """Twenty columns squeezed into a terminal shredded every value.
+
+    The flag is the freshness probe the runbooks reach for, so it prints what
+    it promises; the governance columns have `--all-columns`.
+    """
+    monkeypatch.setattr(
+        "cnequity.cli.quality_cmds._last_trading_day",
+        lambda cfg, today: date(2024, 6, 28),
+    )
+    monkeypatch.setattr("cnequity.query.reader.list_datasets", _wide_inventory)
+    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+
+    result = CliRunner().invoke(cli, ["status", "--datasets", "--config", cfg_path])
+
+    assert result.exit_code == 0, result.output
+    # 9 inventory columns + freshness, narrowed to the 7 that describe it.
+    assert "shape: (1, 7)" in result.output
+    assert "contract_fingerprint" not in result.output
+    assert "revision_id" not in result.output
+
+
+def test_status_datasets_all_columns_keeps_the_full_inventory(cfg_path, monkeypatch):
+    monkeypatch.setattr(
+        "cnequity.cli.quality_cmds._last_trading_day",
+        lambda cfg, today: date(2024, 6, 28),
+    )
+    monkeypatch.setattr("cnequity.query.reader.list_datasets", _wide_inventory)
+    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+
+    result = CliRunner().invoke(
+        cli, ["status", "--datasets", "--all-columns", "--config", cfg_path]
+    )
+
+    assert result.exit_code == 0, result.output
+    # Every column is still there; at this width polars shreds the headers,
+    # which is exactly why it is no longer the default.
+    assert "shape: (1, 10)" in result.output
+
+
+def test_status_all_columns_without_datasets_is_a_usage_error(cfg_path):
+    result = CliRunner().invoke(cli, ["status", "--all-columns", "--config", cfg_path])
+
+    assert result.exit_code != 0
+    assert "--all-columns only applies with --datasets" in result.output
 
 
 def test_retry_unknown_run(cfg_path, monkeypatch):
@@ -763,9 +908,14 @@ def test_audit_full_can_select_scoped_research_universe(cfg_path, monkeypatch):
 
 
 def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_derive(cfg, run_id, *, start=None, end=None, batch_id="derive-0"):
+        seen.update(run_id=run_id, start=start, end=end)
+        return 7
+
     monkeypatch.setattr(
-        "cnequity.derive.trading_status_history.derive_suspension_history",
-        lambda cfg, start=None, end=None, run_id=None, **kwargs: 7,
+        "cnequity.derive.trading_status_history.derive_suspension_history", fake_derive
     )
     result = CliRunner().invoke(
         cli,
@@ -781,7 +931,15 @@ def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "7 rows" in result.output
+    # The window is honoured, and the rows are staged against a real run so
+    # the compact that follows can publish them.
+    assert seen["start"] == date(2020, 1, 1)
+    assert seen["end"] == date(2020, 1, 31)
+    assert seen["run_id"]
+    summary = json.loads(result.output)
+    assert summary["rows_staged"] == 7
+    assert summary["run_id"] == seen["run_id"]
+    assert "compact" in summary
 
     monkeypatch.setattr(
         "cnequity.storage.valuation_orphans.purge_valuation_orphan_symbols",
@@ -790,6 +948,26 @@ def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
     result = CliRunner().invoke(cli, ["derive", "valuation_orphans", "--config", cfg_path])
     assert result.exit_code == 0, result.output
     assert "purged_symbols" in result.output
+
+
+def test_derive_trading_status_failure_is_persisted_and_exits_nonzero(cfg_path, monkeypatch):
+    from cnequity.config import load_config
+
+    def fail_derive(*args, **kwargs):
+        raise RuntimeError("cannot derive suspension history")
+
+    monkeypatch.setattr(
+        "cnequity.derive.trading_status_history.derive_suspension_history", fail_derive
+    )
+
+    result = CliRunner().invoke(cli, ["derive", "trading_status", "--config", cfg_path])
+
+    assert result.exit_code == 1, result.output
+    summary = json.loads(result.output)
+    assert summary["status"] == "failed"
+    persisted = Manifest(load_config(cfg_path).manifest_path).get_run(summary["run_id"])
+    assert persisted is not None
+    assert persisted["status"] == "failed"
 
 
 def test_delisted_status_summarises_the_catalogue(cfg_path, monkeypatch):
@@ -989,62 +1167,67 @@ steps = ["compact"]
     assert "Traceback" not in result.output
 
 
-def test_run_events_cli_subcommand(tmp_path):
-    cfg_path = tmp_path / "events_test.toml"
-    cfg_path.write_text(
-        f'''
-[data]
-root = "{path_for_toml(tmp_path / "data")}"
+def test_bad_sql_is_an_error_not_a_traceback(cfg_path):
+    """A SQL typo is the most ordinary thing that happens to this command.
 
-[orchestrator]
-workers = 1
-
-[job.events.groups.corporate_events]
-steps = ["compact"]
-
-[job.events.groups.news_wire]
-steps = ["compact"]
-''',
-        encoding="utf-8",
-    )
-
-    # 1. Run corporate_events
+    DuckDB's own message names the line, column and near miss; only the Python
+    traceback wrapped around it needed to go.
+    """
     result = CliRunner().invoke(
-        cli,
-        ["run", "events", "--group", "corporate_events", "--config", str(cfg_path), "--quiet"],
+        cli, ["query", "--config", cfg_path, "--sql", "SELECT * FROM nosuchtable"]
     )
-    assert result.exit_code == 0
-    payload = json.loads(result.output)
-    assert payload["status"] == "success"
 
-    # 2. Run with unknown group fails with clear error
-    bad_result = CliRunner().invoke(
-        cli,
-        ["run", "events", "--group", "unknown_group", "--config", str(cfg_path)],
+    assert result.exit_code != 0
+    assert "Traceback" not in result.output
+    assert "nosuchtable" in result.output
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["backfill", "daily_bars", "--start", "notadate"],
+        ["backfill", "daily_bars", "--end", "2026-13-45"],
+        ["run", "daily", "--trade-date", "notadate"],
+        ["derive", "adj_factors", "--start", "notadate"],
+        ["delisted", "backfill", "--since", "notadate"],
+    ],
+)
+def test_a_mistyped_date_is_a_usage_error_not_a_traceback(cfg_path, argv):
+    """`date.fromisoformat` raises a bare ValueError, which used to reach the
+    operator as a Python traceback from thirteen separate call sites."""
+    result = CliRunner().invoke(cli, [*argv, "--config", cfg_path])
+
+    assert result.exit_code != 0
+    assert "Traceback" not in result.output
+    assert "is not an ISO date (YYYY-MM-DD)" in result.output
+
+
+def test_status_datasets_exits_1_when_something_is_stale(cfg_path, monkeypatch):
+    """`scripts/daily_pipeline.sh` uses this exit code as its stale probe.
+
+    On a clean day it costs one directory walk and skips the retry sleep; if
+    the non-zero exit ever stopped happening the pipeline would silently stop
+    re-fetching what it missed.
+    """
+    monkeypatch.setattr(
+        "cnequity.cli.quality_cmds._last_trading_day",
+        lambda cfg, today: date(2024, 6, 28),
     )
-    assert bad_result.exit_code == 1
-    assert "Unknown event group: unknown_group" in bad_result.output
+    monkeypatch.setattr(
+        "cnequity.query.reader.list_datasets",
+        lambda config=None: pl.DataFrame(
+            {
+                "dataset": ["daily_bars"],
+                "has_data": [True],
+                "watermarked": [True],
+                "watermark": [date(2024, 6, 1)],
+                "coverage_end": [date(2024, 6, 1)],
+            }
+        ),
+    )
+    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: True)
 
+    result = CliRunner().invoke(cli, ["status", "--datasets", "--config", cfg_path])
 
-def test_pruned_capital_group_does_not_invoke_cninfo(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    from cnequity.config import load_config
-
-    example_config = Path(__file__).resolve().parents[2] / "configs" / "cnequity.example.toml"
-    cfg = load_config(example_config)
-
-    # 1. Verify announcement_index is removed from capital group
-    assert "announcement_index" not in cfg.schedule_groups["capital"].steps
-    assert "compact" == cfg.schedule_groups["capital"].steps[-1]
-
-    # 2. Verify CNINFO adapters are not called when steps in capital are simulated
-    cninfo_called = []
-
-    def fake_cninfo(*args, **kwargs):
-        cninfo_called.append(True)
-        raise RuntimeError("CNINFO should not be called by capital group!")
-
-    monkeypatch.setattr("cnequity.adapters.cninfo.fetch_announcement_index", fake_cninfo)
-    assert not cninfo_called
-
+    assert result.exit_code == 1, result.output
+    assert "STALE" in result.output

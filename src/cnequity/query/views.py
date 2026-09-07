@@ -11,6 +11,7 @@ from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS, DatasetSpec
 from cnequity.domain.partitions import uses_hive
 from cnequity.domain.schemas import DATASET_SCHEMAS, PRIMARY_KEYS
+from cnequity.domain.trading_status import evidence_rank_sql
 from cnequity.storage.revisions import resolve_committed_root
 
 
@@ -87,9 +88,17 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _canonical_order_sql(name: str, columns: set[str]) -> str:
-    """Return the DuckDB ordering used to select one canonical lake row."""
+def _canonical_order_sql(name: str, columns: set[str] | dict[str, str]) -> str:
+    """Return the DuckDB ordering used to select one canonical lake row.
+
+    Mirrors :func:`cnequity.domain.canonical.dedupe_by_primary_key`, including
+    the datasets whose evidence class outranks recency.
+    """
     order_by: list[str] = []
+    if name == "trading_status":
+        evidence = evidence_rank_sql(columns)
+        if evidence is not None:
+            order_by.append(f"{evidence} DESC")
     if "fetched_at" in columns:
         order_by.append("fetched_at DESC NULLS LAST")
     if "source" in columns:
@@ -112,7 +121,7 @@ def _view_select_sql(
     glob_path: str,
     hive: bool,
     *,
-    columns: set[str] | None = None,
+    columns: set[str] | dict[str, str] | None = None,
 ) -> str:
     """Build a canonical dataset view over all parquet fragments.
 
@@ -167,7 +176,12 @@ def ensure_duckdb_views(config: Config, *, require_data: bool = False) -> Path:
                 f"read_parquet('{glob_path}', "
                 f"hive_partitioning={str(hive).lower()}, union_by_name=true)"
             )
-            columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+            # Types, not just names: the canonical ordering declines a
+            # `fetched_at` that some fragment stored as text, and it can
+            # only decline what it can see.
+            columns = {
+                row[0]: row[1] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
+            }
             con.execute(
                 f"""
                 CREATE OR REPLACE VIEW {name} AS

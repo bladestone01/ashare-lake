@@ -15,7 +15,9 @@ import polars as pl
 from cnequity.cli._root import cli
 from cnequity.cli._shared import (
     _cfg,
+    _run_status_exit_code,
     config_option,
+    parse_date_option,
 )
 from cnequity.derive.adj_factors import compute_adj_factors
 from cnequity.domain.market_time import shanghai_today
@@ -52,6 +54,54 @@ def compact(config_path: str, run_id: str | None):
     )
 
 
+def _derive_trading_status(cfg, *, start: date | None, end: date | None) -> dict:
+    """Run the derive step and publish it, as the daily job would.
+
+    The rows have to reach a committed revision to be worth anything: a
+    consumer reading the lake — including `daily_bars`'s own interior-gap
+    check — reads the committed generation, not the mutable curated directory
+    a direct write would land in. So this is a one-step run through the
+    engine, followed by the same compact the daily job ends with.
+    """
+    engine = JobEngine(cfg)
+    trade_date = shanghai_today()
+    run_id = engine.manifest.start_run(
+        "derive_trading_status",
+        {
+            "trade_date": trade_date.isoformat(),
+            "derive_start": start.isoformat() if start else None,
+            "derive_end": end.isoformat() if end else None,
+        },
+    )
+    context = {"derive_start": start, "derive_end": end, "derive_full": True}
+    summary: dict = {"run_id": run_id}
+    try:
+        derived = engine.run_step("trading_status_derive", trade_date, run_id, context)
+        summary["rows_staged"] = derived.get("rows_written", 0)
+        summary["compact"] = engine.run_step("compact", trade_date, run_id)
+    except Exception as exc:
+        engine.manifest.finish_run(run_id, "failed", error_message=str(exc))
+        raise
+    step_statuses = {
+        str(derived.get("status", "success")),
+        str(summary["compact"].get("status", "success")),
+    }
+    if step_statuses.intersection({"failed", "blocked"}):
+        status = "failed"
+    elif step_statuses.intersection({"warning", "degraded"}):
+        status = "degraded"
+    else:
+        status = "success"
+    engine.manifest.finish_run(
+        run_id,
+        status,
+        rows_written=summary["rows_staged"],
+    )
+    persisted = engine.manifest.get_run(run_id)
+    summary["status"] = str(persisted["status"]) if persisted is not None else status
+    return summary
+
+
 @cli.command()
 @click.argument("name", default="adj_factors")
 @config_option
@@ -76,8 +126,8 @@ def compact(config_path: str, run_id: str | None):
 def derive(name: str, config_path: str, full: bool, start_str: str | None, end_str: str | None):
     """Derive computed datasets."""
     cfg = _cfg(config_path)
-    start = date.fromisoformat(start_str) if start_str else None
-    end = date.fromisoformat(end_str) if end_str else None
+    start = parse_date_option(start_str, "--start")
+    end = parse_date_option(end_str, "--end")
     if start and end and start > end:
         raise click.ClickException("--start must be on or before --end")
     if name == "adj_factors":
@@ -95,36 +145,11 @@ def derive(name: str, config_path: str, full: bool, start_str: str | None, end_s
         summary = derive_industry_index(cfg, start=start, end=end, full=full)
         click.echo(json.dumps(summary, indent=2, default=str))
     elif name == "trading_status":
-        from datetime import timedelta
-
-        from cnequity.derive.trading_status_history import derive_suspension_history
-
-        # The current session's bar is only published by its own compact, so a
-        # manual derive defaults to the previous day and must not turn the
-        # current day's still-uncommitted bar into a suspension. An explicit
-        # ``--end today`` is allowed only once the session is finalized (the
-        # derive path applies the same unfinished-session guard as daily_bars).
-        trade_date = shanghai_today()
-        end = end or trade_date - timedelta(days=1)
-        engine = JobEngine(cfg)
-        run_id = engine.manifest.start_run(
-            "derive",
-            {"trade_date": trade_date.isoformat(), "target": "trading_status"},
-        )
-        try:
-            rows = derive_suspension_history(cfg, start=start, end=end, run_id=run_id)
-            if rows:
-                engine.run_step("compact", trade_date, run_id)
-            engine.manifest.finish_run(
-                run_id,
-                "success",
-                rows_read=rows,
-                rows_written=rows,
-            )
-        except Exception as exc:
-            engine.manifest.finish_run(run_id, "failed", error_message=str(exc))
-            raise
-        click.echo(f"Derived historical suspension: {rows} rows into trading_status")
+        summary = _derive_trading_status(cfg, start=start, end=end)
+        click.echo(json.dumps(summary, indent=2, default=str))
+        exit_code = _run_status_exit_code(str(summary.get("status", "failed")))
+        if exit_code:
+            raise SystemExit(exit_code)
     elif name == "sector_routing":
         from cnequity.derive.sector_routing import derive_sector_routing
 

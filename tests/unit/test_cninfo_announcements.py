@@ -7,16 +7,9 @@ from datetime import date
 import pytest
 
 from cnequity.adapters.cninfo.announcements import (
-    _CNINFO_CATEGORIES,
     _symbol_from_cninfo,
     fetch_announcement_index,
 )
-from cnequity.adapters.cninfo.regulatory import fetch_regulatory_events
-
-
-def test_cninfo_categories_match_the_server_bucket_contract():
-    assert len(_CNINFO_CATEGORIES) == 26
-    assert all(bucket.startswith("category_") and bucket.endswith("_szsh") for bucket in _CNINFO_CATEGORIES)
 
 
 def test_symbol_from_cninfo_maps_exchange_prefixes():
@@ -54,10 +47,9 @@ class _FakeClient:
 
     def post(self, url, data):
         self.calls.append(data)
-        bucket = data["category"]
+        column = data["column"]
         page = data["pageNum"]
-        legacy_key = "szse" if bucket == _CNINFO_CATEGORIES[0] else "sse"
-        batches = self.pages.get(bucket, self.pages.get(legacy_key, []) if bucket in _CNINFO_CATEGORIES[:2] else [])
+        batches = self.pages.get(column, [])
         idx = page - 1
         batch = batches[idx] if idx < len(batches) else []
         has_more = idx + 1 < len(batches)
@@ -86,19 +78,15 @@ def test_fetch_announcement_index_paginates_and_dedupes(monkeypatch):
                     "announcementTitle": "半年报(更正)",
                     "announcementType": "定期报告",
                     "adjunctUrl": "/a1b.pdf",
-                }
-            ],
-        ],
-        "sse": [
-            [
+                },
                 {
                     "secCode": "600519",
                     "announcementId": "B1",
                     "announcementTitle": "分红公告",
                     "announcementType": "分红送配",
                     "adjunctUrl": "/b1.pdf",
-                }
-            ]
+                },
+            ],
         ],
     }
     client = _FakeClient(pages)
@@ -108,7 +96,10 @@ def test_fetch_announcement_index_paginates_and_dedupes(monkeypatch):
     a1 = df.filter(df["symbol"] == "000001.SZ")
     assert a1["title"].to_list() == ["半年报(更正)"]
     assert set(df["symbol"].to_list()) == {"000001.SZ", "600519.SH"}
-    assert len(client.calls) == 27  # 26 category buckets plus one extra page
+    # One walk, not one per exchange: `column` selects a site section, and
+    # every value of it answers with the same all-market result.
+    assert len(client.calls) == 2
+    assert {call["column"] for call in client.calls} == {"szse"}
 
 
 def test_cninfo_rejects_a_row_from_a_different_announcement_date():
@@ -128,9 +119,6 @@ def test_cninfo_rejects_a_row_from_a_different_announcement_date():
 
     with pytest.raises(RuntimeError, match="does not match requested 2024-06-28"):
         fetch_announcement_index(date(2024, 6, 28), client=_FakeClient(pages))
-
-    with pytest.raises(RuntimeError, match="does not match requested 2024-06-28"):
-        fetch_regulatory_events(date(2024, 6, 28), client=_FakeClient(pages))
 
 
 def test_cninfo_accepts_the_live_endpoint_epoch_millisecond_announcement_time():
@@ -281,47 +269,6 @@ def test_cninfo_rejects_non_list_announcement_batch():
         fetch_announcement_index(date(2024, 6, 28), client=MalformedClient())
 
 
-def test_regulatory_skips_rows_without_stable_identity():
-    from cnequity.adapters.cninfo.regulatory import fetch_regulatory_events
-
-    pages = {
-        "szse": [
-            [
-                {
-                    "secCode": "000001",
-                    "announcementTitle": "行政处罚公告",
-                },
-                {
-                    "secCode": "000001",
-                    "announcementId": "R1",
-                    "announcementTitle": "行政处罚公告",
-                },
-            ]
-        ],
-        "sse": [[]],
-    }
-    df = fetch_regulatory_events(date(2024, 6, 28), client=_FakeClient(pages))
-    assert df["event_id"].to_list() == ["reg-R1"]
-
-
-def test_regulatory_skips_non_object_rows_and_keeps_valid_rows():
-    pages = {
-        "szse": [
-            [
-                None,
-                {
-                    "secCode": "000001",
-                    "announcementId": "R1",
-                    "announcementTitle": "行政处罚公告",
-                },
-            ]
-        ],
-        "sse": [[]],
-    }
-    df = fetch_regulatory_events(date(2024, 6, 28), client=_FakeClient(pages))
-    assert df["event_id"].to_list() == ["reg-R1"]
-
-
 def test_fetch_announcement_index_uses_rate_limiter_when_config_given():
     calls: list[str] = []
 
@@ -331,7 +278,7 @@ def test_fetch_announcement_index_uses_rate_limiter_when_config_given():
 
     client = _FakeClient({"szse": [[]], "sse": [[]]})
     fetch_announcement_index(date(2024, 6, 28), client=client, config=_Cfg())
-    assert calls == ["cninfo"] * 26
+    assert calls == ["cninfo"]
 
 
 class _OverrunClient:
@@ -357,7 +304,7 @@ class _OverrunClient:
             "announcementTitle": "x",
             "adjunctUrl": "/x.pdf",
         }
-        if data["category"] != _CNINFO_CATEGORIES[0]:
+        if data["column"] == "sse":
             return _FakeResponse({"announcements": [], "hasMore": False, "totalpages": 0})
         reported_total_pages = (
             self.total_pages if self.reported_total_pages is None else self.reported_total_pages
@@ -373,7 +320,7 @@ class _OverrunClient:
 def test_fetch_announcement_index_stops_at_totalpages_even_when_hasmore_lies():
     client = _OverrunClient(total_pages=3)
     df = fetch_announcement_index(date(2024, 1, 31), client=client)
-    assert client.calls == 28  # first bucket pages 1..3 plus 25 empty buckets
+    assert client.calls == 3  # pages 1..3
     assert df.height == 3
 
 
@@ -384,7 +331,7 @@ def test_fetch_announcement_index_rejects_a_repeated_page():
 
         def post(self, url, data):
             self.calls += 1
-            if data["category"] != _CNINFO_CATEGORIES[0]:
+            if data["column"] == "sse":
                 return _FakeResponse({"announcements": [], "hasMore": False})
             return _FakeResponse(
                 {
@@ -400,30 +347,21 @@ def test_fetch_announcement_index_rejects_a_repeated_page():
             )
 
     client = RepeatedPageClient()
-    findings: list[dict] = []
-    df = fetch_announcement_index(date(2024, 1, 31), client=client, findings=findings)
-    assert df.height == 1
-    assert findings[0]["check"] == "cninfo_truncation_at_100_pages"
-    assert findings[0]["bucket"] == _CNINFO_CATEGORIES[0]
-    assert findings[0]["page"] == 2
-    assert client.calls == 27
+    with pytest.raises(RuntimeError, match="announcement.*repeated page"):
+        fetch_announcement_index(date(2024, 1, 31), client=client)
+    assert client.calls == 2
 
 
-@pytest.mark.parametrize(
-    ("fetch", "title"),
-    [
-        (fetch_announcement_index, "公告"),
-        (fetch_regulatory_events, "行政处罚决定"),
-    ],
-)
-def test_cninfo_fetchers_continue_after_a_full_page_without_pagination_metadata(fetch, title):
+def test_cninfo_fetchers_continue_after_a_full_page_without_pagination_metadata():
+    title = "公告"
+
     class NoPaginationMetadataClient:
         def __init__(self):
             self.calls = 0
 
         def post(self, url, data):
             self.calls += 1
-            if data["category"] != _CNINFO_CATEGORIES[0]:
+            if data["column"] == "sse":
                 return _FakeResponse({"announcements": []})
             page = data["pageNum"]
             if page == 1:
@@ -448,9 +386,9 @@ def test_cninfo_fetchers_continue_after_a_full_page_without_pagination_metadata(
             return _FakeResponse({"announcements": batch})
 
     client = NoPaginationMetadataClient()
-    df = fetch(date(2024, 1, 31), client=client)
+    df = fetch_announcement_index(date(2024, 1, 31), client=client)
     assert df.height == 31
-    assert client.calls == 27  # first bucket pages 1..2 plus 25 empty buckets
+    assert client.calls == 2  # a short page ends the walk without metadata
 
 
 def test_fetch_announcement_index_rejects_empty_page_before_totalpages():
@@ -486,7 +424,7 @@ def test_fetch_announcement_index_uses_totalpages_when_hasmore_is_false():
 
         def post(self, url, data):
             self.calls += 1
-            if data["category"] != _CNINFO_CATEGORIES[0]:
+            if data["column"] == "sse":
                 return _FakeResponse({"announcements": [], "hasMore": False, "totalpages": 0})
             item = {
                 "secCode": "000001",
@@ -497,7 +435,7 @@ def test_fetch_announcement_index_uses_totalpages_when_hasmore_is_false():
 
     client = StaleHasMoreClient()
     df = fetch_announcement_index(date(2024, 1, 31), client=client)
-    assert client.calls == 27
+    assert client.calls == 2
     assert set(df["announcement_id"].to_list()) == {"P1", "P2"}
 
 
@@ -505,7 +443,7 @@ def test_fetch_announcement_index_uses_totalpages_when_hasmore_is_false():
 def test_fetch_announcement_index_accepts_string_totalpages(total_pages):
     client = _OverrunClient(total_pages=3, reported_total_pages=total_pages)
     df = fetch_announcement_index(date(2024, 1, 31), client=client)
-    assert client.calls == 28
+    assert client.calls == 3
     assert df.height == 3
 
 
@@ -533,7 +471,7 @@ def test_fetch_announcement_index_normalizes_string_hasmore():
         }
     )
     df = fetch_announcement_index(date(2024, 1, 31), client=client)
-    assert len(client.calls) == 27
+    assert len(client.calls) == 2
     assert df.height == 1
 
 
@@ -570,29 +508,6 @@ def test_fetch_announcement_index_rejects_malformed_pagination_metadata(field, v
         fetch_announcement_index(date(2024, 1, 31), client=MalformedMetaClient())
 
 
-def test_fetch_announcement_index_accepts_totalpages_zero_with_rows():
-    class SmallBucketClient:
-        def post(self, url, data):
-            if data["category"] != _CNINFO_CATEGORIES[0]:
-                return _FakeResponse({"announcements": [], "totalpages": 0, "hasMore": False})
-            return _FakeResponse(
-                {
-                    "announcements": [
-                        {
-                            "secCode": "000001",
-                            "announcementId": "small",
-                            "announcementTitle": "公告",
-                        }
-                    ],
-                    "totalpages": 0,
-                    "hasMore": False,
-                }
-            )
-
-    df = fetch_announcement_index(date(2024, 1, 31), client=SmallBucketClient())
-    assert df["announcement_id"].to_list() == ["small"]
-
-
 def test_fetch_announcement_index_raises_runtime_error_on_transport_failure(monkeypatch):
     monkeypatch.setattr("cnequity.adapters.cninfo.announcements.time.sleep", lambda *_: None)
 
@@ -605,3 +520,88 @@ def test_fetch_announcement_index_raises_runtime_error_on_transport_failure(monk
 
     with pytest.raises(RuntimeError, match="CNINFO announcement pagination failed"):
         fetch_announcement_index(date(2024, 6, 28), client=_BoomClient())
+
+
+def test_totalpages_zero_is_a_short_page_not_a_contradiction():
+    """CNINFO reports floor(records / 30), so a small bucket says zero pages.
+
+    Measured on the live endpoint: a `category` bucket holding 25 rows answers
+    `totalpages=0`, and 2026-01-01's 1375 rows answer `totalpages=45` with the
+    last 25 on page 46. Treating the count as a page total drops the tail of
+    almost every day; treating zero as impossible fails every small bucket.
+    """
+
+    class ShortPageClient:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, url, data):
+            self.calls += 1
+            rows = [
+                {
+                    "secCode": "000001",
+                    "announcementId": f"A{index}",
+                    "announcementTitle": "公告",
+                }
+                for index in range(25)
+            ]
+            return _FakeResponse(
+                {
+                    "announcements": rows if data["pageNum"] == 1 else [],
+                    "totalRecordNum": 25,
+                    "totalpages": 0,
+                    "hasMore": False,
+                }
+            )
+
+        def close(self):
+            pass
+
+    client = ShortPageClient()
+    df = fetch_announcement_index(date(2024, 1, 31), client=client)
+    assert df.height == 25
+    assert client.calls == 1
+
+
+def test_a_partial_last_page_is_still_read():
+    """The walk follows the record total past the reported page count."""
+
+    class UnderReportedPagesClient:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, url, data):
+            self.calls += 1
+            page = data["pageNum"]
+            if page == 1:
+                rows = [
+                    {
+                        "secCode": "000001",
+                        "announcementId": f"A{index}",
+                        "announcementTitle": "公告",
+                    }
+                    for index in range(30)
+                ]
+            elif page == 2:
+                rows = [
+                    {"secCode": "000001", "announcementId": "tail", "announcementTitle": "公告"}
+                ]
+            else:
+                rows = []
+            return _FakeResponse(
+                {
+                    "announcements": rows,
+                    "totalRecordNum": 31,
+                    "totalpages": 1,  # floor(31 / 30)
+                    "hasMore": page == 1,
+                }
+            )
+
+        def close(self):
+            pass
+
+    client = UnderReportedPagesClient()
+    df = fetch_announcement_index(date(2024, 1, 31), client=client)
+    assert client.calls == 2
+    assert df.height == 31
+    assert "tail" in df["announcement_id"].to_list()
