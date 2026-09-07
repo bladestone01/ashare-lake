@@ -110,9 +110,9 @@ def test_event_groups_run_on_weekend_while_daily_groups_gated(tmp_path, monkeypa
     cfg = Config(
         data_root=tmp_path / "data",
         schedule_groups={"capital": ScheduleGroup(at="17:00", steps=["test_dummy_step"])},
-        event_groups={
-            "corporate_events": ScheduleGroup(at="events", steps=["test_dummy_step"]),
-            "news_wire": ScheduleGroup(at="events", steps=["test_dummy_step"]),
+        events_groups={
+            "disclosures": ScheduleGroup(at="20:00", steps=["test_dummy_step"]),
+            "news_wire": ScheduleGroup(at="21:00", steps=["test_dummy_step"]),
         },
     )
     init_data_layout(cfg)
@@ -123,7 +123,7 @@ def test_event_groups_run_on_weekend_while_daily_groups_gated(tmp_path, monkeypa
 
     executed: list[str] = []
 
-    @register_step("test_dummy_step", group="corporate_events")
+    @register_step("test_dummy_step")
     def _dummy(config, trade_date, run_id, context):
         executed.append(f"{run_id}:{trade_date}")
         return {"status": "success", "rows_read": 0, "rows_written": 0}
@@ -142,7 +142,7 @@ def test_event_groups_run_on_weekend_while_daily_groups_gated(tmp_path, monkeypa
 
     # 2. Event group must bypass is_trading_day gate on weekend
     event_res = engine.run_job(
-        "events:corporate_events",
+        "events:disclosures",
         weekend,
         steps=["test_dummy_step"],
     )
@@ -152,7 +152,7 @@ def test_event_groups_run_on_weekend_while_daily_groups_gated(tmp_path, monkeypa
     # 3. Verify Manifest records distinct job type
     run_record = engine.manifest.get_run(event_res["run_id"])
     assert run_record is not None
-    assert run_record["job_name"] == "events:corporate_events"
+    assert run_record["job_name"] == "events:disclosures"
 
     # 4. Daily group with ignore_calendar=True also bypasses gate
     daily_ignore_res = engine.run_job(

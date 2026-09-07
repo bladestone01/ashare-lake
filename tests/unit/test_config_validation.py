@@ -164,15 +164,18 @@ def test_example_config_validates(monkeypatch):
         # so enabling minute bars cannot drag transaction records along.
         "ticks",
     }
-    assert set(cfg.event_groups) == {"corporate_events", "news_wire"}
-    assert cfg.event_groups["corporate_events"].steps == [
+    assert set(cfg.events_groups) == {"disclosures", "regulatory", "news_wire"}
+    assert cfg.events_groups["disclosures"].steps == [
         "announcement_index",
+        "compact",
+    ]
+    assert cfg.events_groups["regulatory"].steps == [
         "regulatory_events",
         "compact",
     ]
-    assert cfg.event_groups["news_wire"].steps == [
-        "flash_news_wire",
+    assert cfg.events_groups["news_wire"].steps == [
         "news_headlines",
+        "flash_news_wire",
         "compact",
     ]
     assert cfg.minute_bars_enabled is False
