@@ -366,7 +366,8 @@ at = "16:00"
 parallel = true
 steps = [
   "instruments", "trading_calendar", "trading_status",
-  "corporate_actions", "daily_bars", "index_bars",
+  "corporate_actions", "daily_bars", "trading_status_derive",
+  "index_bars",
   "compact", "derive_adj_factors", "derive_industry_index",
 ]
 
