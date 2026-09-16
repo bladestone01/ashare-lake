@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import gzip
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -62,8 +61,10 @@ def _zstd_backend() -> str | None:
     """Return the available zstd implementation, preferring stdlib bindings."""
 
     try:
-        if importlib.util.find_spec("compression.zstd") is not None:
-            return "stdlib"
+        import compression.zstd as _stdlib_zstd  # type: ignore[import-not-found]
+
+        del _stdlib_zstd
+        return "stdlib"
     except (ImportError, ModuleNotFoundError):
         pass
     try:
