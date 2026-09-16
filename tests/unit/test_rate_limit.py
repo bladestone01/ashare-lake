@@ -24,13 +24,43 @@ INTERVAL = 0.1
 MIN_OBSERVED = INTERVAL * 0.3
 
 
-def test_rate_limiter_enforces_minimum_interval(tmp_path):
+def test_rate_limiter_enforces_minimum_interval(tmp_path, monkeypatch):
+    """The second call must wait out the interval the first one reserved.
+
+    Asserts on the sleep the limiter asks for rather than on measured wall
+    time. The deadline is computed from `time.time()` — it has to be, it is
+    shared across processes through a JSON file — so a clock step on a CI
+    runner retires it early and a `perf_counter` measurement then reports no
+    wait while the limiter is behaving correctly. That failed a release build
+    at 0.98 ms against a 30 ms floor.
+    """
+    now = [1_000.0]
+    slept: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: now[0])
+    monkeypatch.setattr("cnequity.domain.rate_limit.time.sleep", fake_sleep)
+
+    limiter = RateLimiter("test", INTERVAL, tmp_path / "rate_limits")
+    limiter.wait()
+    limiter.wait()
+
+    # The first call owns the current slot and sleeps not at all.
+    assert slept == [pytest.approx(INTERVAL)]
+
+
+def test_rate_limiter_defer_persists_a_shared_cooldown(tmp_path, monkeypatch):
     state_dir = tmp_path / "rate_limits"
-    limiter = RateLimiter("test", INTERVAL, state_dir)
-    limiter.wait()
-    t0 = time.perf_counter()
-    limiter.wait()
-    assert time.perf_counter() - t0 >= MIN_OBSERVED
+    limiter = RateLimiter("sina_bars", 1.0, state_dir)
+    monkeypatch.setattr("cnequity.domain.rate_limit.time.time", lambda: 100.0)
+
+    limiter.defer(30.0)
+
+    state = json.loads((state_dir / "sina_bars.json").read_text(encoding="utf-8"))
+    assert state["next_allowed_at"] == 130.0
 
 
 def _worker_wait(state_dir: str) -> float:
@@ -196,11 +226,22 @@ def test_config_source_request_caps_concurrent_calls_across_call_sites(tmp_path)
 
 
 def test_config_source_request_combines_qps_spacing_with_inflight_cap(tmp_path):
-    """Pacing and the shared lease both apply at the actual call boundary."""
+    """Pacing and the shared lease both apply at the actual call boundary.
+
+    The interval is deliberately far larger than scheduler jitter. At 40 ms
+    the tolerance was 24 ms, which is the same order as the descheduling a
+    loaded machine imposes between the limiter releasing a thread and that
+    thread reading the clock: the measured gap collapsed to 11 ms and failed
+    here while the limiter was behaving correctly (`peak <= 2` held). Timing
+    assertions only mean something when the quantity under test dominates the
+    noise, so the interval leads the jitter by an order of magnitude.
+    """
+    interval = 0.2
+    hold = 0.5  # > interval, so two requests genuinely overlap in the cap
     cfg = Config(
         data_root=tmp_path / "data",
         workers=4,
-        source_intervals={"eastmoney": 0.04},
+        source_intervals={"eastmoney": interval},
         source_concurrency={"eastmoney": 2},
     )
     active = 0
@@ -211,12 +252,20 @@ def test_config_source_request_combines_qps_spacing_with_inflight_cap(tmp_path):
     def _request(_index: int) -> None:
         nonlocal active, peak
         with cfg.source_request("eastmoney"):
+            # Stamp before contending for `lock`, not inside it. Taking the
+            # timestamp under the mutex measures "when this thread won the
+            # mutex", so a thread descheduled between the limiter releasing it
+            # and the mutex being acquired records late — which compresses the
+            # *measured* gap below the interval the limiter actually enforced
+            # and failed this assertion under full-suite load (observed 11 ms
+            # for a 40 ms interval, while `peak <= 2` still held).
+            started = time.perf_counter()
             with lock:
-                starts.append(time.perf_counter())
+                starts.append(started)
                 active += 1
                 peak = max(peak, active)
             try:
-                time.sleep(0.12)
+                time.sleep(hold)
             finally:
                 with lock:
                     active -= 1
@@ -227,8 +276,8 @@ def test_config_source_request_combines_qps_spacing_with_inflight_cap(tmp_path):
     assert peak <= 2
     assert len(starts) == 3
     ordered = sorted(starts)
-    assert ordered[1] - ordered[0] >= 0.04 * 0.6
-    assert ordered[2] - ordered[1] >= 0.04 * 0.6
+    assert ordered[1] - ordered[0] >= interval * 0.6
+    assert ordered[2] - ordered[1] >= interval * 0.6
 
 
 def test_source_aliases_share_the_narrowest_configured_vendor_cap(tmp_path):
@@ -243,6 +292,20 @@ def test_source_aliases_share_the_narrowest_configured_vendor_cap(tmp_path):
             (cfg.meta_root / "rate_limits" / "concurrency-ths.json").read_text(encoding="utf-8")
         )
         assert state["limit"] == 1
+
+
+def test_sina_endpoint_aliases_share_one_vendor_cap(tmp_path):
+    cfg = Config(
+        data_root=tmp_path / "data",
+        workers=8,
+        source_concurrency={"sina": 4, "sina_bars": 2},
+    )
+
+    with cfg.source_slot("sina_bars"):
+        state = json.loads(
+            (cfg.meta_root / "rate_limits" / "concurrency-sina.json").read_text(encoding="utf-8")
+        )
+        assert state["limit"] == 2
 
 
 def _hold_source_slot(args: tuple[str, float]) -> tuple[float, float]:

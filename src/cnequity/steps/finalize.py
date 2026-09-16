@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -776,14 +777,130 @@ def step_audit(config: Config, trade_date: date, run_id: str, context: dict) -> 
     from cnequity.quality.audit import run_audit
 
     findings = run_audit(config, run_id, trade_date, context)
+    by_severity = context.get("audit_by_severity", {}) if isinstance(context, dict) else {}
+    errors = int(by_severity.get("error", 0))
+
+    # This step depends on `compact`, so by the time it runs the rows are
+    # already in curated: the audit has never been able to *prevent* anything,
+    # only describe it afterwards. `aggregate_run_status` already fails a run
+    # on a core step that failed, so the missing piece was only ever this
+    # status. Recording the verdict in shadow mode first means the gate can be
+    # switched on against measured evidence rather than a guess about how many
+    # runs it would have stopped.
+    gate = getattr(config, "audit_gate", "shadow")
+    would_block = errors > 0
+    status = "failed" if (would_block and gate == "block") else "success"
+    if would_block and gate != "off":
+        _record_audit_gate_verdict(config, run_id, trade_date, gate, by_severity)
+        logger.warning(
+            "audit gate (%s): %d error finding(s)%s",
+            gate,
+            errors,
+            " — failing this run" if gate == "block" else " would have failed this run",
+        )
+
     out = {"rows_read": findings, "rows_written": findings}
     _record_dataset_result(
         config,
         run_id,
         "audit",
         "audit",
-        "success",
+        status,
         criticality="core",
         rows_written=findings,
     )
+    return out
+
+
+def _record_audit_gate_verdict(
+    config: Config,
+    run_id: str,
+    trade_date: date,
+    gate: str,
+    by_severity: dict,
+) -> None:
+    """Append one line of evidence about what the gate did, or would have done.
+
+    A JSONL so a quarter of runs can be read back with one pass before anyone
+    decides to switch `[quality].audit_gate` to "block".
+    """
+    path = config.meta_root / "quality" / "audit_gate.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "run_id": run_id,
+        "trade_date": trade_date.isoformat(),
+        "gate": gate,
+        "blocked": gate == "block",
+        "by_severity": dict(by_severity),
+    }
+    try:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    except OSError:
+        # Evidence is useful, not load-bearing; never fail a run over it.
+        logger.debug("could not append audit gate verdict to %s", path)
+
+
+@register_step(
+    "ths_official_snapshot",
+    group="core",
+    depends_on=["compact"],
+    description="Capture licensed peer snapshots for the arbitration checks",
+)
+def step_ths_official_snapshot(
+    config: Config, trade_date: date, run_id: str, context: dict
+) -> dict:
+    """Refresh the peer snapshots ``audit`` arbitrates against.
+
+    Placed between ``compact`` and ``audit`` because it needs the session just
+    published and its output is what the arbitration checks read. Without it
+    those checks are permanently silent: they read ``meta/source_snapshots`` and
+    nothing else writes there.
+
+    Valuations are the reason this is daily rather than occasional. The upstream
+    publishes no valuation history at all, so a session not captured on the day
+    is gone — the accumulating record is the whole product. Bars and corporate
+    actions are refreshed alongside because both feed arbitration and both move.
+
+    Statements are **not** here. They change on disclosure days, so a daily
+    sweep of 300 securities buys nothing; `cne ths-official snapshot --what
+    financials` covers them when it matters.
+
+    Never fails the run. No key, verification switched off, or an unreachable
+    source all return a skipped result — an absent second opinion is not a
+    reason to fail a day's ingestion.
+    """
+    from cnequity.steps.bars import snapshot_daily_bars_ths_official
+    from cnequity.steps.capital import snapshot_valuations_ths_official
+    from cnequity.steps.fundamentals import snapshot_corporate_actions_ths_official
+
+    if not config.sources.get("ths_official", False):
+        return {"rows_written": 0, "status": "skipped", "reason": "source not enabled"}
+    if not getattr(config, "ths_official_verify_enabled", True):
+        return {"rows_written": 0, "status": "skipped", "reason": "verify off"}
+    if not getattr(config, "ths_official_api_key", None):
+        return {"rows_written": 0, "status": "skipped", "reason": "no api key"}
+
+    out: dict = {"rows_written": 0}
+    for label, call in (
+        ("valuations", lambda: snapshot_valuations_ths_official(config, run_id, as_of=trade_date)),
+        (
+            "daily_bars",
+            lambda: snapshot_daily_bars_ths_official(
+                config, run_id, start=trade_date - timedelta(days=45), end=trade_date
+            ),
+        ),
+        (
+            "corporate_actions",
+            lambda: snapshot_corporate_actions_ths_official(config, run_id),
+        ),
+    ):
+        try:
+            result = call()
+        except Exception as exc:  # noqa: BLE001 — a peer outage is not a failed day
+            logger.warning("ths_official snapshot: %s failed: %s", label, exc)
+            out[label] = {"status": "error", "reason": str(exc)[:200]}
+            continue
+        out[label] = result
+        out["rows_written"] += int(result.get("rows_written", 0) or 0)
     return out

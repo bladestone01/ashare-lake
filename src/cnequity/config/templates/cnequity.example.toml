@@ -19,7 +19,7 @@ derive_workers = 4
 # Maximum in-flight requests per source.  Pacing (`min_interval_seconds`) is
 # still the QPS guard; these caps protect upstream connection capacity when
 # independent DAG steps or derives overlap.
-source_concurrency = { eastmoney = 4, ths = 2, ths_pages = 1, ths_bonus = 1, cninfo = 2, pboc = 2, nbs = 2, exchange = 2, sina = 4, sina_bars = 2, bse = 2, baostock = 1, tushare = 2 }
+source_concurrency = { tdx_protocol = 4, eastmoney = 4, ths = 2, ths_pages = 1, ths_bonus = 1, cninfo = 2, pboc = 2, nbs = 2, exchange = 2, sina = 4, sina_bars = 2, bse = 2, baostock = 1, tushare = 2, ths_official = 2 }
 batch_size = 100
 max_retries = 3
 retry_backoff_seconds = 5
@@ -29,6 +29,19 @@ batch_stale_seconds = 3600  # running batches without heartbeat for this long �
 # TTL for symbol/window-level source-empty evidence.  Set to 0 to retry every
 # missing key; instrument catalog revisions still invalidate live evidence.
 negative_evidence_ttl_days = 7
+
+[quality]
+# What a run does when the lake audit reports `error` findings.
+#   off    — record nothing, never fail (pre-0.8.2 behaviour)
+#   shadow — record what would have been blocked, but let the run succeed
+#   block  — fail the run, so `cne status` and the pipeline exit code see it
+# The audit step depends on `compact`, so it runs *after* the rows are in
+# curated: blocking fails the run, it does not prevent the write. Shadow mode
+# appends one line per affected run to `meta/quality/audit_gate.jsonl`, which
+# is what to read before switching this to "block" — a gate turned on without
+# knowing how often it fires is a gate that gets turned off again.
+# Only `error` gates; the 32 checks that emit `warning` never do.
+audit_gate = "shadow"
 
 [tdx_protocol]
 enabled = true
@@ -80,6 +93,10 @@ timeout_sec = 30
 # push2/push2his. Point it at any proxy that has one (Clash, ssh -D, a China
 # VPS). When unset, httpx still honors HTTPS_PROXY / HTTP_PROXY env vars.
 # proxy = "http://127.0.0.1:7890"
+# Optional failover for proxy instability: only push2his historical K-lines
+# retry once with trust_env=false. Keep false where policy requires all traffic
+# to use the proxy.
+direct_fallback = false
 
 [sources.ths]
 # 同花顺 — primary source for sector_bars (board index OHLC), history and daily.
@@ -171,6 +188,22 @@ batch_rest_seconds = 120
 enabled = false
 min_interval_seconds = 1.0
 # token = "..."
+
+# Optional 同花顺 official API (fuyao.aicubes.cn) — a licensed peer source, never
+# a primary. With no key every path that uses it degrades to silence and the lake
+# keeps its existing sources, so leaving this section out costs only the extra
+# cross-checks. Prefer HITHINK_FINANCE_API_KEY so the credential never enters config.
+#
+# `verify` and `backfill` are deliberately separate. Verification writes source
+# snapshots and findings and never touches curated rows, so it is safe whenever a
+# key is present. Backfill changes what the lake holds — the 2016-2024 balance
+# sheet and cash-flow gap — so it stays off until asked for.
+[sources.ths_official]
+enabled = false
+min_interval_seconds = 0.4
+verify = true
+backfill = false
+# api_key = "..."
 
 [margin_trading]
 # "exchange" reads 融资融券 detail from the SSE and SZSE, which compile it from
@@ -344,7 +377,16 @@ steps = ["index_bars"]
 [[job.daily.waves]]
 name = "finalize"
 parallel = false
-steps = ["compact", "derive_adj_factors", "derive_industry_index", "audit"]
+# `ths_official_snapshot` refreshes the peer data `audit` arbitrates against.
+# Without it those checks are permanently silent — nothing else writes the
+# snapshots they read. It skips itself when no key is configured.
+steps = [
+    "compact",
+    "derive_adj_factors",
+    "derive_industry_index",
+    "ths_official_snapshot",
+    "audit",
+]
 
 # Group start times. Every `daily*` job takes the same non-blocking
 # `daily_ingestion` lock, so a group that is still running when the next one

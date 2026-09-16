@@ -1,17 +1,11 @@
-# Code of Conduct
+# 行为准则
 
-## Our standard
+这个项目希望对不同背景、不同经验水平的人都好用。几条约定，不复杂：
 
-We want this project to be useful to people with different backgrounds and levels of experience.
-Participants are expected to be respectful, constructive, and specific when discussing data quality,
-implementation choices, and competing tools.
+- **对事不对人。** 聊数据质量、实现取舍或者别的同类工具，说清楚是哪里、为什么就行。
+- **别骚扰、歧视或者人身攻击**，也别把别人的私人信息贴出来。
+- **别提交自己都知道有问题的数据或数据源报告。** 这个项目的价值全建立在数据可信上。
 
-Unacceptable behaviour includes harassment, discrimination, personal attacks, publishing private
-information, and deliberately misleading reports about data or source behaviour.
+issue、PR、discussion 和提交信息，都照这个来。
 
-## Enforcement
-
-Report problems privately to the maintainer through the security contact listed in
-[SECURITY.md](SECURITY.md) when the report contains sensitive information. Otherwise, contact the
-maintainer through the repository issue or discussion system. Reports will be reviewed and handled
-as promptly as a personal open-source project permits.
+真碰上不合适的内容，维护者会编辑或删掉，必要时也会限制参与。拿不准的，开个 issue 问一声就好。

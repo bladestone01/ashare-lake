@@ -90,6 +90,18 @@ class Config:
     # to manifests, checkpoints, or provenance.
     tushare_token: str | None = field(default=None, repr=False)
     tushare_timeout_sec: float = 30.0
+    # Optional 同花顺 official API key. Read from [sources.ths_official].api_key
+    # or HITHINK_FINANCE_API_KEY, and never written to manifests, checkpoints,
+    # or provenance. The whole source is optional: with no key every path that
+    # uses it degrades to silence and the lake keeps its existing sources.
+    ths_official_api_key: str | None = field(default=None, repr=False)
+    ths_official_timeout_sec: float = 30.0
+    # Verification (arbitration, cross-checks) is safe to run whenever a key is
+    # present — it writes source snapshots and findings, never curated rows.
+    # Backfilling content is not: it changes what the lake holds, so it stays
+    # off until asked for explicitly. One flag for each, never one for both.
+    ths_official_verify_enabled: bool = True
+    ths_official_backfill_enabled: bool = False
     universe_default: str = "all_a"
     daily_waves: list[WaveConfig] = field(default_factory=list)
     schedule_groups: dict[str, ScheduleGroup] = field(default_factory=dict)
@@ -208,6 +220,16 @@ class Config:
     # Keep the option at the end so historical positional Config(...) callers
     # retain their argument order.
     negative_evidence_ttl_days: int = 7
+    # "off" | "shadow" | "block".  The audit runs after compact, so it has
+    # never been able to stop bad data reaching curated; "shadow" records what
+    # it would have blocked so the gate can be switched on with evidence
+    # rather than optimism.  See [quality].audit_gate.
+    audit_gate: str = "shadow"
+    # Keep new compatibility options at the end for the same reason. If an
+    # explicit proxy fails only for push2his, this permits one retry without
+    # proxy/environment routing; default-off avoids bypassing mandatory proxy
+    # policies in existing deployments.
+    eastmoney_direct_fallback: bool = False
 
     def __post_init__(self) -> None:
         """Normalize path-like fields for programmatic configurations.
@@ -236,6 +258,17 @@ class Config:
 
             self._rate_limiters = SourceRateLimiters(self)
         self._rate_limiters.wait(source)  # type: ignore[union-attr]
+
+    def defer_source(self, source: str, seconds: float) -> None:
+        """Share a source cooling-off deadline with all local processes."""
+        self._validate_source_limits()
+        if self._rate_limiters is None:
+            from cnequity.adapters.throttle import SourceRateLimiters
+
+            self._rate_limiters = SourceRateLimiters(self)
+        limiters = self._rate_limiters
+        if hasattr(limiters, "defer"):
+            limiters.defer(source, seconds)  # type: ignore[union-attr]
 
     @contextmanager
     def source_slot(
@@ -409,7 +442,13 @@ class Config:
             "tdx_protocol",
             self.tdx_min_interval_ms / 1000.0,
             self.tdx_lock_timeout_sec,
-            self.source_concurrency_for("tdx_protocol"),
+            # Fall back to the TDX lane width, not the global ``workers``
+            # budget.  This cap is a socket-level semaphore; when it is
+            # tighter than the pool feeding it, every TDX lane serializes
+            # behind it.  ``cne config init`` writes ``workers = 1`` on
+            # macOS/Windows, so the old fallback silently collapsed the whole
+            # L0/L1 fan-out to one in-flight request on a default install.
+            self.source_concurrency_for("tdx_protocol", self.tdx_daily_worker_count()),
             str(self.meta_root / "rate_limits"),
             self.tdx_lock_timeout_sec,
         )
@@ -513,11 +552,16 @@ def load_config(path: str | Path) -> Config:
     sources: dict[str, bool] = {}
     source_intervals: dict[str, float] = {}
     eastmoney_proxy: str | None = None
+    eastmoney_direct_fallback = False
     eastmoney_timeout_sec = 15.0
     baostock_batch_size = 20
     baostock_batch_rest_seconds = 120.0
     tushare_token: str | None = os.environ.get("TUSHARE_TOKEN") or None
     tushare_timeout_sec = 30.0
+    ths_official_api_key: str | None = os.environ.get("HITHINK_FINANCE_API_KEY") or None
+    ths_official_timeout_sec = 30.0
+    ths_official_verify_enabled = True
+    ths_official_backfill_enabled = False
     for name, val in sources_raw.items():
         if isinstance(val, dict):
             sources[name] = bool(val.get("enabled", True))
@@ -536,6 +580,8 @@ def load_config(path: str | Path) -> Config:
                     break
             if name == "eastmoney" and val.get("proxy"):
                 eastmoney_proxy = str(val["proxy"]).strip() or None
+            if name == "eastmoney" and val.get("direct_fallback") is not None:
+                eastmoney_direct_fallback = bool(val["direct_fallback"])
             if name == "eastmoney" and val.get("timeout_sec") is not None:
                 eastmoney_timeout_sec = float(val["timeout_sec"])
             # No eastmoney batch_size / batch_rest_seconds: the batch cool-down
@@ -552,6 +598,15 @@ def load_config(path: str | Path) -> Config:
                     tushare_token = str(val["token"]).strip() or None
                 if val.get("timeout_sec") is not None:
                     tushare_timeout_sec = float(val["timeout_sec"])
+            if name == "ths_official":
+                if val.get("api_key"):
+                    ths_official_api_key = str(val["api_key"]).strip() or None
+                if val.get("timeout_sec") is not None:
+                    ths_official_timeout_sec = float(val["timeout_sec"])
+                if val.get("verify") is not None:
+                    ths_official_verify_enabled = bool(val["verify"])
+                if val.get("backfill") is not None:
+                    ths_official_backfill_enabled = bool(val["backfill"])
         else:
             sources[name] = bool(val)
 
@@ -598,6 +653,9 @@ def load_config(path: str | Path) -> Config:
     failover_raw = raw.get("failover", {})
     exchange_audit_raw = raw.get("exchange_audit", {})
     incremental_raw = raw.get("incremental", {})
+    quality_raw = raw.get("quality", {})
+    if not isinstance(quality_raw, dict):
+        quality_raw = {}
     raw_archive_raw = raw.get("raw_archive", {})
     if not isinstance(raw_archive_raw, dict):
         raw_archive_raw = {}
@@ -666,11 +724,16 @@ def load_config(path: str | Path) -> Config:
         sources=sources,
         source_intervals=source_intervals,
         eastmoney_proxy=eastmoney_proxy,
+        eastmoney_direct_fallback=eastmoney_direct_fallback,
         eastmoney_timeout_sec=eastmoney_timeout_sec,
         baostock_batch_size=baostock_batch_size,
         baostock_batch_rest_seconds=baostock_batch_rest_seconds,
         tushare_token=tushare_token,
         tushare_timeout_sec=tushare_timeout_sec,
+        ths_official_api_key=ths_official_api_key,
+        ths_official_timeout_sec=ths_official_timeout_sec,
+        ths_official_verify_enabled=ths_official_verify_enabled,
+        ths_official_backfill_enabled=ths_official_backfill_enabled,
         universe_default=str(raw.get("universe", {}).get("default", "all_a")),
         daily_waves=daily_waves,
         schedule_groups=schedule_groups,
@@ -712,6 +775,7 @@ def load_config(path: str | Path) -> Config:
             exchange_audit_raw.get("turnover_max_fraction", 0.15)
         ),
         negative_evidence_ttl_days=int(incremental_raw.get("negative_evidence_ttl_days", 7)),
+        audit_gate=str(quality_raw.get("audit_gate", "shadow")).strip().lower(),
         config_path=config_path,
     )
     return cfg
@@ -776,6 +840,8 @@ def validate_config(cfg: Config) -> list[str]:
         errors.append("orchestrator.batch_size must be >= 1")
     if cfg.negative_evidence_ttl_days < 0:
         errors.append("[incremental].negative_evidence_ttl_days must be >= 0")
+    if cfg.audit_gate not in {"off", "shadow", "block"}:
+        errors.append("[quality].audit_gate must be one of: off, shadow, block")
     if cfg.raw_archive_compression not in {"gzip", "none"}:
         errors.append("[raw_archive].compression must be 'gzip' or 'none'")
     if cfg.raw_archive_max_payload_bytes is not None and cfg.raw_archive_max_payload_bytes < 1:

@@ -26,9 +26,21 @@ import polars as pl
 from cnequity.domain.frames import is_blank
 
 PitMode = Literal["strict", "best_effort"]
-PitQuality = Literal["strict", "reconstructed", "snapshot_only"]
+PitQuality = Literal["strict", "reconstructed", "snapshot_only", "not_applicable"]
 PIT_MODES: tuple[PitMode, ...] = ("strict", "best_effort")
-PIT_QUALITIES: tuple[PitQuality, ...] = ("strict", "reconstructed", "snapshot_only")
+# ``not_applicable`` exists because the other three had to cover a case none of
+# them describes: a by-date dataset that makes no point-in-time claim at all.
+# That used to be spelled ``strict``, to keep the exported contract total, and
+# it read as the strongest possible claim on 29 of the 30 datasets carrying it
+# -- ``daily_bars`` included. A consumer reading the contract had no way to
+# tell "this source is exact as of that date" from "nobody has thought about
+# it for this table". See ADR-0011.
+PIT_QUALITIES: tuple[PitQuality, ...] = (
+    "strict",
+    "reconstructed",
+    "snapshot_only",
+    "not_applicable",
+)
 
 # These are intentionally optional storage columns.  They are not added to
 # DATASET_SCHEMAS' required shape until every writer can provide them.  Readers
@@ -45,6 +57,14 @@ PIT_STORAGE_DTYPES: dict[str, pl.DataType] = {
     "observed_at": pl.Datetime("us", "UTC"),
     "revision_id": pl.Utf8,
 }
+
+# A truncated SHA-256.  This digest identifies a vintage; it is not a security
+# boundary, and it is stored on every row of every PIT dataset, so its width is
+# a storage decision.  At 96 bits the chance of any collision across the
+# current 12.2M PIT rows is ~1e-15 and ~1e-13 at a hundred times that, while
+# the full 64-character form costs 389 MB against 73 MB here — on datasets
+# totalling 190 MB, and copied whole into each committed generation.
+REVISION_ID_HEX_CHARS = 24
 
 # Current PIT registry members.  Keeping this small constant independent of
 # DatasetSpec avoids a domain import cycle; registry code re-exports the same
@@ -94,7 +114,7 @@ def revision_id_for_row(row: Mapping[str, object]) -> str:
         separators=(",", ":"),
         default=_json_default,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:REVISION_ID_HEX_CHARS]
 
 
 def _as_datetime_expr(df: pl.DataFrame, column: str) -> pl.Expr:
@@ -152,14 +172,24 @@ def normalize_pit_storage_columns(
             out = out.with_columns(pl.lit(None, dtype=PIT_STORAGE_DTYPES[column]).alias(column))
 
     if derive_revision and "revision_id" in out.columns:
-        values: list[str | None] = []
-        for row in out.iter_rows(named=True):
-            existing = row.get("revision_id")
-            if existing is None or not str(existing).strip():
-                values.append(revision_id_for_row(row))
-            else:
-                values.append(str(existing))
-        out = out.with_columns(pl.Series("revision_id", values, dtype=pl.Utf8))
+        # Hashing is per-row by definition, but deciding *whether* any row
+        # needs it is not. The unconditional `iter_rows` below cost 3.5 us a
+        # row whatever the column held: 19 s to read
+        # `financial_statement_items` and 17 s for `top_holders`, spent
+        # recomputing digests that were already on disk. Check first, and only
+        # walk the frame when something is actually missing.
+        stripped = pl.col("revision_id").cast(pl.Utf8, strict=False).str.strip_chars()
+        missing = out.select((stripped.is_null() | (stripped == "")).alias("__m"))["__m"]
+        if missing.any():
+            values: list[str] = []
+            for row, needs in zip(out.iter_rows(named=True), missing, strict=True):
+                if needs:
+                    values.append(revision_id_for_row(row))
+                else:
+                    values.append(str(row["revision_id"]).strip())
+            out = out.with_columns(pl.Series("revision_id", values, dtype=pl.Utf8))
+        else:
+            out = out.with_columns(stripped.alias("revision_id"))
     return out
 
 

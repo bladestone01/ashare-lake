@@ -2,7 +2,12 @@
 
 ## 支持的版本
 
-安全修复合入 `main` 的最新提交。1.0 之前的 `0.x` 不维护长期补丁分支。
+| 版本 | 状态 |
+| --- | --- |
+| 最新 `0.x` 发布 | ✅ 接受安全修复 |
+| 更早的 `0.x` | ❌ 不维护补丁分支 |
+
+安全修复合入 `main` 并随下一个版本发布。1.0 之前不提供长期支持分支——请保持在最新版本。
 
 ## 如何报告漏洞
 
@@ -10,7 +15,7 @@
 
 优先任选其一：
 
-1. [GitHub Security Advisories](https://github.com/rootSunc/cnequity/security/advisories/new)
+1. [GitHub Security Advisories](https://github.com/rootSunc/CNEquity/security/advisories/new)
    （私密报告），或
 2. 通过仓库所有者（GitHub：`rootSunc`）建立私密联系渠道。
 

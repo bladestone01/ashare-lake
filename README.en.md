@@ -2,11 +2,11 @@
 <p align="center"><b>Starting with China's A-share market, CNEquity turns fragmented sources into a refreshable, reproducible local data layer for people and AI agents.</b></p>
 
 <p align="center">
-  <a href="https://github.com/rootSunc/cnequity/actions/workflows/ci.yml"><img src="https://github.com/rootSunc/cnequity/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/rootSunc/CNEquity/actions/workflows/ci.yml"><img src="https://github.com/rootSunc/CNEquity/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://pypi.org/project/cnequity/"><img src="https://img.shields.io/pypi/v/cnequity?logo=pypi&amp;logoColor=white&amp;color=orange" alt="PyPI version"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python 3.10+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
-  <a href="https://rootsunc.github.io/cnequity/"><img src="https://img.shields.io/badge/docs-site-2f80ed.svg" alt="Docs site"></a>
+  <a href="https://rootsunc.github.io/CNEquity/"><img src="https://img.shields.io/badge/docs-site-2f80ed.svg" alt="Docs site"></a>
   <a href="README.md"><img src="https://img.shields.io/badge/文档-中文-lightgrey.svg" alt="中文"></a>
 </p>
 
@@ -16,21 +16,51 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/cne-serve-hero-demo.png" alt="CNEquity illustrative dashboard with synthetic full-coverage heatmap" width="1100" />
+  <img src="docs/assets/cne-serve-datasets.png" alt="cne serve console: tier, fetch semantics, partition granularity, watermark, rows and size for all 42 registered datasets" width="1100" />
 </p>
 
-> This is a synthetic README demo, explicitly marked `ILLUSTRATIVE DEMO`; the full-coverage heatmap is not a claim about current production data.
+<p align="center"><sub><code>cne serve</code>, read-only console — a real capture: tier, fetch semantics, partition granularity, watermark, row count and size per dataset</sub></p>
 
 CNEquity is open financial data infrastructure for China markets. It starts with A-shares and turns fragmented market, fundamental, event, flow, industry, and macro sources into an open, local data layer with provenance and a stable research contract.
 
-## Architecture
+## Why a lake
 
 <p align="center">
-  <img src="docs/assets/architecture-diagram-v3.png" alt="CNEquity architecture diagram" width="1100" />
+  <img src="docs/assets/survivorship-gap.svg" alt="Same basket, same dates — the only difference is whether the delisted names are still in it" width="820" />
 </p>
-<p align="center"><sub>Public sources → adapters and orchestration → local Parquet lake → quality, query, and read-only services</sub></p>
 
-The boundary is deliberate: adapters fetch, the orchestrator schedules and retries, staging becomes curated and derived, quality audits the result, and query / service layers stay read-only. More: [architecture overview](docs/architecture/overview.md).
+The same equal-weight buy-and-hold, the same dates. The only difference is
+**whether names that later delisted are still in the basket**. Use "stocks that
+exist today" as a historical universe — all a current-roster vendor can give
+you — and the 2016–2021 five-year return goes from **5.9% to 12.0%**, twice
+what it was.
+
+The error **is not visible**: those names are not zero, they are absent.
+Delisted names, adjustment factors, and PIT are first-class here — not an
+afterthought on a coverage list.
+
+```bash
+python scripts/survivorship_gap.py --svg docs/assets/survivorship-gap.svg
+```
+
+## Why not just AkShare / Tushare / a fetch skill
+
+AkShare and agent fetch skills answer "how do I fetch?" — a snapshot of now,
+with no history contract. Tushare is cloud wide tables. Qlib / vn.py are
+research / trading platforms. **CNE** owns the middle: many sources, one
+contract, a resumable local Parquet lake.
+
+| What you care about | **CNEquity** | AkShare / efinance | Tushare Pro | Baostock | Qlib / vn.py |
+|--|--|--|--|--|--|
+| Local, resumable data base | **Lake + daily jobs** | On-demand; you orchestrate | Cloud credits | Session fetch, no lake | Platform-tied |
+| Provenance | **Row-level + validated on write** | No shared contract | Platform fields | No lake contract | Varies |
+| Research semantics | **`load()`: adjust / universe / PIT** | DIY | DIY | DIY | Platform |
+| Delisted names kept | **Yes — no survivorship bias** | Up to caller | Per endpoint | Per endpoint | Per source |
+| When a source fails | **Fail the batch**, retry by batch | Up to caller | Up to vendor | Up to vendor | Varies |
+| Signup / token needed | **No** | No | Credits required | No | Per source |
+
+Point by point: [comparison](docs/comparison.md).
+
 
 ## Data in ~30 seconds
 
@@ -41,7 +71,9 @@ cne demo --sample            # deterministic synthetic lake; no network
 ```
 
 Measured at about 25 seconds. Needs **TDX quote hosts** reachable (mainland access is more reliable);
-if it fails, try `cne sources probe --only tdx_protocol`. The demo writes to its own
+if it fails, run `cne doctor` (no config or network needed), then
+`cne sources probe --only tdx_protocol --config configs/cnequity.demo.toml`.
+With no network at all, `cne demo --sample` builds an offline lake instead. The demo writes to its own
 `data/cnequity-demo/` directory and never touches a full lake.
 
 If TDX is unreachable, `cne demo --sample` still verifies installation, Parquet writes,
@@ -68,25 +100,52 @@ cne demo --research --symbols 600519.SH
 # raw return -24.25% → hfq return -14.39% (example output; changes with the as-of date)
 ```
 
-## Why a lake
+## What it gives you
 
-<p align="center">
-  <img src="docs/assets/survivorship-gap.svg" alt="Same basket, same dates — the only difference is whether the delisted names are still in it" width="820" />
-</p>
+| | |
+|---|---|
+| **Ingestion** | 42 datasets · 14 upstream sources · primary/backup routing · per-batch retry, resume and watermark reconciliation |
+| **Research semantics** | Adjustment (hfq / qfq derived at query time) · historical index and industry membership · point-in-time fundamentals · **delisted names kept** |
+| **Data contract** | Schema validated before write · row-level provenance (`source` / `data_version` / `fetched_at`) · breaking changes require a version bump |
+| **Quality** | 84 audit checks · cross-source comparison · coverage-gap and staleness detection · configurable publication gate |
+| **Storage** | Local Parquet + DuckDB · per-dataset partition granularity · atomic writes · immutable generations and time travel |
+| **Consumption** | `load()` · DuckDB views · Polars · 6 MCP tools · read-only operations console |
+| **Operations** | Daily orchestration · launchd / cron templates · source health probes · portable snapshots and delta packages |
 
-The same equal-weight buy-and-hold, the same dates. The only difference is
-**whether names that later delisted are still in the basket**. Use "stocks that
-exist today" as a historical universe — all a current-roster vendor can give
-you — and the 2016–2021 five-year return goes from **5.9% to 12.0%**, twice
-what it was.
+Everything runs locally. **No signup, token or credits.**
 
-The error **is not visible**: those names are not zero, they are absent.
-Delisted names, adjustment factors, and PIT are first-class here — not an
-afterthought on a coverage list.
+## Glance at the lake
+
+Once the lake is up, `cne serve` is the read-only operations console. The
+overview shows health, Fresh / Stale counts, the coverage heatmap and action
+items; datasets, runs and quality are separate pages. It never writes the
+lake — ingestion, retry and cleanup stay on the CLI.
 
 ```bash
-python scripts/survivorship_gap.py --svg docs/assets/survivorship-gap.svg
+cne serve     # http://127.0.0.1:8787
+cne sources probe   # health of 14 upstream hosts (probe on CLI, display on serve)
 ```
+
+<p align="center">
+  <img src="docs/assets/cne-serve-hero-demo.png" alt="Lake overview: health, fresh/stale counts, coverage heatmap and action items" width="1100" />
+</p>
+
+<p align="center"><sub>Overview page. Synthetic README illustration, marked <code>ILLUSTRATIVE DEMO</code> in the image — the full-coverage heatmap is not a claim about current production data.</sub></p>
+
+Details: [serve](docs/modules/serve.md) ·
+[source-health](docs/operations/source-health.md).
+
+## What you can ask it
+
+| What you want to know | How you get it |
+|--|--|
+| Moutai five-year return, adjusted | `load("daily_bars", symbols=[...], adjust="hfq")` |
+| ★ Moutai PE historical percentile | `valuation_metrics` + window percentile |
+| ★ Factor IC in 2018, no look-ahead | `load("financial_statement_items", as_of="2018-04-30")` |
+| ★ Last 60 sessions before delisting | `delisting_events` + `daily_bars` |
+| ★ Equal-weight return, no survivorship bias | `scripts/survivorship_gap.py` (chart above) |
+| Dragon-tiger / unlocks / sector flow | `dragon_tiger` · `share_unlock_schedule` · `sector_fund_flow` |
+| ★ CSI 300 / Shenwan membership years ago | `index_constituents` · `industry_members` |
 
 ## Your own lake, in four commands
 
@@ -133,34 +192,6 @@ them. **Fetch tools give you now; a lake gives you history.**
   <a href="#faq">FAQ</a>
 </p>
 
-## What you can ask it
-
-| What you want to know | How you get it |
-|--|--|
-| Moutai five-year return, adjusted | `load("daily_bars", symbols=[...], adjust="hfq")` |
-| ★ Moutai PE historical percentile | `valuation_metrics` + window percentile |
-| ★ Factor IC in 2018, no look-ahead | `load("financial_statement_items", as_of="2018-04-30")` |
-| ★ Last 60 sessions before delisting | `delisting_events` + `daily_bars` |
-| ★ Equal-weight return, no survivorship bias | `scripts/survivorship_gap.py` (chart above) |
-| Dragon-tiger / unlocks / sector flow | `dragon_tiger` · `share_unlock_schedule` · `sector_fund_flow` |
-| ★ CSI 300 / Shenwan membership years ago | `index_constituents` · `industry_members` |
-
-## Why not just AkShare / Tushare / a fetch skill
-
-AkShare and agent fetch skills answer "how do I fetch?" — a snapshot of now,
-with no history contract. Tushare is cloud wide tables. Qlib / vn.py are
-research / trading platforms. **CNE** owns the middle: many sources, one
-contract, a resumable local Parquet lake.
-
-| What you care about | **CNEquity** | AkShare / fetch skills | Tushare Pro | Qlib / vn.py |
-|--|--|--|--|--|
-| Local, resumable data base | **Lake + daily jobs** | On-demand; you own orchestration | Cloud credits | Platform-tied |
-| Provenance | **Row-level** | Usually no shared contract | Platform fields | Varies |
-| Research semantics | **`load()`: adjust / universe / PIT** | DIY | DIY | Platform |
-| When a source fails | **Fail the batch**, retry by batch | Up to caller | Up to vendor | Varies |
-
-Point by point: [comparison](docs/comparison.md).
-
 ## Datasets
 
 **42** registered datasets (synced with `domain/datasets.py`). Columns:
@@ -181,6 +212,15 @@ Point by point: [comparison](docs/comparison.md).
 
 Intraday (1m / 5m / ticks) is **off by default** — see
 [runbook](docs/operations/runbook.md#日内数据minute_bars--minute_bars_5m).
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture-diagram-v3.png" alt="CNEquity architecture diagram" width="1100" />
+</p>
+<p align="center"><sub>Public sources → adapters and orchestration → local Parquet lake → quality, query, and read-only services</sub></p>
+
+The boundary is deliberate: adapters fetch, the orchestrator schedules and retries, staging becomes curated and derived, quality audits the result, and query / service layers stay read-only. More: [architecture overview](docs/architecture/overview.md).
 
 ## Keeping it current
 
@@ -230,19 +270,6 @@ claude mcp add cnequity -- cne mcp --config /abs/path/to/cnequity.toml
 per dataset); the contract travels in the responses. Details:
 [MCP reference](docs/reference/mcp.md).
 
-## Glance at the lake
-
-Once the lake is up, `cne serve` shows coverage, freshness, and bytes by tier
-(read-only — it never writes the lake):
-
-```bash
-cne serve     # http://127.0.0.1:8787
-cne sources probe   # health of 14 upstream hosts (probe on CLI, display on serve)
-```
-
-Details: [serve](docs/modules/serve.md) ·
-[source-health](docs/operations/source-health.md).
-
 ## FAQ
 
 **Q: How long does `cne init` take, and how much disk?**
@@ -283,8 +310,8 @@ More: [troubleshooting](docs/operations/troubleshooting.md) ·
 
 ## Project status and docs
 
-Personal project: issues and PRs welcome, responses best-effort. See the current [ROADMAP](ROADMAP.md).
-[CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md) ·
+Personal project: issues and PRs welcome, responses best-effort.
+[SECURITY](SECURITY.md) ·
 [CHANGELOG](CHANGELOG.md).
 
 Full index: [docs/README.md](docs/README.md). Common entry points:

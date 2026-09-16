@@ -6,6 +6,190 @@ the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-09-13
+
+One breaking data-contract change, and the storage/quality work that came with
+the audit. `cne contract diff contracts/v0.8.1.json contracts/v0.9.0.json`
+reports 29 breaking and 0 compatible differences, all of them the same field.
+
+### Changed — BREAKING (data contract)
+
+- **`pit_quality` gains `not_applicable`, and 29 datasets move to it.**
+  The value fell back to the literal `strict` for any dataset that makes no
+  point-in-time claim, so 29 of the 42 registered datasets published
+  `pit_quality: "strict"` — `daily_bars`, `trade_ticks` and `trading_calendar`
+  among them — while `announcement_index` was the only genuine one. The
+  contract was complete (it also published `pit: false` and
+  `pit_grade: "none"`), but a consumer reading `pit_quality` alone got the
+  strongest possible claim for a table nobody had considered.
+
+  **Migration.** No data changes and no re-fetch: this is a metadata value
+  only. A consumer that treats `pit_quality == "strict"` as "safe for
+  point-in-time research" should now read `pit` (boolean) or `pit_grade`,
+  which were already correct. A consumer that enumerates the vocabulary must
+  accept the fourth value. `announcement_index` is unchanged.
+
+  Rationale and the rejected alternatives are in the naming-debt section of
+  [ADR-0011](docs/adr/0011-bitemporal-columns-are-carried-not-required.md).
+
+
+### Added
+
+- **`cne clean --keep-revision-generations N` (default 5), and
+  [ADR-0010](docs/adr/0010-bounded-generation-retention.md).** Every commit
+  copies the whole dataset into a new immutable generation and nothing ever
+  removed one: 307 generations and 16 GB against 14 GB of curated data, of
+  which `adj_factors` alone was 46 generations and 9.5 GB. Retention drops the
+  bytes of old generations while keeping every receipt — the receipt is the
+  lineage record and costs a few KB — and never touches the generation
+  `current.json` resolves to. On the measured lake it reclaims 11.2 GB of
+  16 GB. The ADR records why hard-linking unchanged files was implemented and
+  reverted instead.
+
+- **`[quality].audit_gate` and pipeline escalation, with
+  [ADR-0012](docs/adr/0012-the-audit-gates-in-shadow-first.md).** 84 checks ran
+  after every load and could not change what a run reported: `step_audit`
+  recorded `success` unconditionally. It can now record `failed` on an `error`
+  finding, and defaults to `shadow` — the run still succeeds, but every
+  affected run appends its severity breakdown to
+  `meta/quality/audit_gate.jsonl`, so the gate can be armed against measured
+  evidence. Separately, `CNE_SOFT_FAIL_MAX_DAYS` (default 3) escalates a soft
+  group that fails several days running: `CNE_SOFT_FAIL_OK=1` made every soft
+  failure exit 0, which is how a group stayed down for three days unnoticed
+  (`docs/operations/runbook.md`). One bad day stays warn-only; three in a row
+  exits 1.
+
+- **`scripts/sync_schema_docs.py`, gated in CI.** `docs/datasets/schema.md` was
+  hand-maintained and had drifted: 11 of the 42 registered datasets had no
+  section at all (`top_holders`, `share_structure`, `delisting_events`,
+  `news_headlines`, …), and nothing tied a column added in `domain/schemas.py`
+  to the page. The script syncs column names, order and types from the registry
+  while carrying the hand-written `说明` cell across by column name — including
+  rows that stand for a group (`open / high / low / close`), whose shared note
+  now reaches each column instead of being dropped. Prose sections are never
+  touched; `--check` fails the build when the two disagree.
+
+- **`PIT 双时态扩展列` is its own section.** It sat under `#### instruments`,
+  which is not a PIT dataset, so it read as a property of the wrong table.
+
+### Fixed
+
+- **`pit_quality` is documented as a placeholder, not a claim.** It falls back
+  to the literal `strict` for any dataset with no point-in-time claim, so 29 of
+  42 datasets publish `strict` — `daily_bars` included — while
+  `announcement_index` is the only genuine one. The contract is complete (it
+  also publishes `pit: false` and `pit_grade: "none"`), but reading
+  `pit_quality` alone inverts the meaning. `docs/datasets/contract.md` now
+  names `pit` as the field to read. Renaming the value is breaking on 29
+  datasets and is left to a versioned release; see the naming-debt section of
+  [ADR-0011](docs/adr/0011-bitemporal-columns-are-carried-not-required.md).
+
+- **The bitemporal PIT columns now reach disk.** `available_at`,
+  `source_published_at`, `observed_at` and `revision_id` are declared in the
+  contract and normalised on read, but `validate_dataframe` projects to exactly
+  the registered columns and therefore dropped all four on the way to a write —
+  no PIT dataset could ever store one, and `reader.py` compensated by splitting
+  them out and `hstack`ing them back after validation. Validation now carries
+  them through when a frame already has them (registered schemas are unchanged;
+  they stay optional), compaction materialises them, and a file that predates
+  them is rewritten once. Reading a `financial_statement_items` partition drops
+  from 0.55 s to 0.003 s, and the full dataset from ~19 s to ~0.1 s, because
+  `revision_id` is no longer re-hashed row by row on every read.
+
+  Two consequences worth knowing. `observed_at` is excluded from the business
+  digest alongside `fetched_at` — it is the same fact under its bitemporal
+  name, and counting it would mint a revision on every reconciliation pass.
+  And storing a digest per row is not free, so `revision_id` is now a
+  96-bit (24 hex character) truncated SHA-256 rather than the full 64: the
+  chance of any collision across the current 12.2M PIT rows is ~1e-15, and
+  the full width would have added 389 MB to 190 MB of curated parquet instead
+  of 73 MB — every byte of which is also copied into each committed
+  generation. Nothing had persisted the old width, so no migration is needed.
+
+### Removed
+
+- **`ROADMAP.md` and `CONTRIBUTING.md`.** The product boundary they described is
+  already in [comparison](docs/comparison.md), and the development conventions —
+  package layout, the commit convention, the CI gates and their local
+  equivalents — now live in
+  [development/conventions](docs/development/conventions.md), where the rest of
+  the developer documentation is.
+
+### Changed
+
+- **`CODE_OF_CONDUCT.md` is three rules and a sentence.** A personal project does
+  not need a reporting apparatus it cannot staff.
+
+## [0.8.1] — 2026-09-13
+
+No dataset contract changes: `cne contract diff` reports zero breaking and zero
+compatible differences against 0.8.0. A lake without a HiThink key is unaffected
+by everything in the Added section — the source stays inert and its peer checks
+stay silent, per [ADR-0008](docs/adr/0008-optional-keyed-sources.md).
+
+### Added
+
+- **An optional licensed peer for the datasets the lake already holds.** Daily
+  bars, financial statements, valuations, sector bars and corporate actions can
+  be sourced from a licensed endpoint and used to arbitrate disagreements — a
+  disputed value is switched only when a third source backs it. Includes the
+  2016–2024 balance and cash-flow backfill, ETF codes routed to the fund
+  endpoint, and valuation snapshots accumulated daily because the upstream keeps
+  no history.
+- **`cne ths-official` — the command group for that source.** `backfill`,
+  `repair-bars`, `resource-sectors` and `snapshot`, each reporting `skipped`
+  rather than failing when no key is configured.
+- **Three checks the audit could not make before.** Balance sheets must balance;
+  a valuation column holding amounts instead of ratios is caught; and the
+  compliance register is checked against what `curated` actually holds rather
+  than against its own routing table. The last one found two real gaps: `bse`
+  wrote to `daily_bars` and `trading_status` with no policy entry, and six
+  registered sources wrote to datasets that do not route to them.
+- **The Beijing Stock Exchange is registered.** It was writing rows while absent
+  from `sources/SOURCES.yml`, so its terms could not be looked up at all. Every
+  permission field stays `unknown` — the site answers 403 from this egress.
+- **ADR-0008 (optional keyed sources) and ADR-0009 (share dilution is one
+  fact).**
+
+### Changed
+
+- **Chinese README now introduces the serve console.** The new 数据运维页面
+  section explains what `cne serve` shows and embeds the labelled dashboard
+  illustration.
+- **The community files follow open-source convention.** `NOTICE` carries
+  attribution only rather than a second copy of the licence text;
+  `CODE_OF_CONDUCT.md` is in Chinese to match the rest of the project's
+  first-language docs, and gains scope, a private contact and stated
+  consequences; `SECURITY.md` states supported versions as a table.
+  `CONTRIBUTING.md` moves to `.github/`, where GitHub still surfaces it, and now
+  documents the commit convention and the CI gates with their local
+  equivalents.
+- **`ROADMAP.md` no longer tracks shipped work.** It had been left at "Now ·
+  0.6" and "Next · 0.7" while the project shipped 0.8.
+
+### Fixed
+
+- **Every documentation link served a 404.** GitHub Pages is case-sensitive, and
+  13 links — including `pyproject`'s `Documentation` URL shown on PyPI and
+  mkdocs' own `site_url` — pointed at `rootsunc.github.io/cnequity` rather than
+  `/CNEquity`.
+- **Windows CI could not parse the test config.** Four `ths_official` config
+  tests wrote a raw `Path` into a TOML string, so the runner's `D:\a\…` became
+  invalid escapes. This was the only failing job on 0.8.0's last commit.
+- **Open-end funds were classified as exchange-traded.** A `51` prefix swept all
+  188 `519xxx` codes into the tradable universe, and TDX answered with a NAV
+  series: 436,533 rows in `daily_bars` carrying a close but zero volume and zero
+  turnover on every one.
+- **A security that never traded could be inferred as delisted.** No bar history
+  looked identical to history that stopped; absence of evidence is no longer
+  evidence.
+- **`.git-blame-ignore-revs` matched nothing.** August's history rewrite gave
+  both formatting commits new ids, so GitHub silently ignored the file.
+- **A test read a gitignored config.** `test_the_shipped_configs_run_it_before_audit`
+  named `configs/cnequity.toml` — the user's own config — so it passed on a
+  developer's machine and failed on every clean checkout. It now covers the two
+  templates that actually ship.
+
 ## [0.8.0] — 2026-09-06
 
 ### Added
@@ -1344,16 +1528,17 @@ First public release of the self-hosted A-share Parquet data layer.
 - TLS verify on by default for HTTP clients
 - Project URLs point at `rootSunc/cnequity`
 
-[Unreleased]: https://github.com/rootSunc/cnequity/compare/v0.8.0...main
-[0.8.0]: https://github.com/rootSunc/cnequity/compare/v0.7.3...v0.8.0
-[0.7.3]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.3
-[0.7.2]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.2
-[0.7.1]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.1
-[0.7.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.7.0
-[0.6.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.6.0
-[0.5.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.5.0
-[0.4.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.4.0
-[0.3.1]: https://github.com/rootSunc/cnequity/releases/tag/v0.3.1
-[0.3.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.3.0
-[0.2.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.2.0
-[0.1.0]: https://github.com/rootSunc/cnequity/releases/tag/v0.1.0
+[Unreleased]: https://github.com/rootSunc/CNEquity/compare/v0.8.1...main
+[0.8.1]: https://github.com/rootSunc/CNEquity/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/rootSunc/CNEquity/compare/v0.7.3...v0.8.0
+[0.7.3]: https://github.com/rootSunc/CNEquity/releases/tag/v0.7.3
+[0.7.2]: https://github.com/rootSunc/CNEquity/releases/tag/v0.7.2
+[0.7.1]: https://github.com/rootSunc/CNEquity/releases/tag/v0.7.1
+[0.7.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.7.0
+[0.6.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.6.0
+[0.5.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.5.0
+[0.4.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.4.0
+[0.3.1]: https://github.com/rootSunc/CNEquity/releases/tag/v0.3.1
+[0.3.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.3.0
+[0.2.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.2.0
+[0.1.0]: https://github.com/rootSunc/CNEquity/releases/tag/v0.1.0
